@@ -52,6 +52,7 @@ CATALOGUE_COMMANDS: dict[str, tuple[str, ...]] = {
     "pi": ("pi", "--list-models"),
     "opencode": ("opencode", "models"),
     "devin": ("devin", "models", "list"),
+    "antigravity": ("agy", "models"),
 }
 
 
@@ -181,10 +182,28 @@ def parse_devin_catalogue(output: str) -> list[str]:
     return list(dict.fromkeys(models))
 
 
+def parse_antigravity_catalogue(output: str) -> list[str]:
+    """Parse ``agy models`` into exact model ids, once each.
+
+    One model per line as ``<id><TAB><display name>``, after a
+    ``Fetching available models...`` progress line that carries no tab. The
+    id is what ``--model`` takes; the display name is left out.
+    """
+    models: list[str] = []
+    for raw in output.splitlines():
+        if "\t" not in raw:
+            continue
+        model = raw.split("\t", 1)[0].strip()
+        if _MODEL_ID.fullmatch(model):
+            models.append(model)
+    return list(dict.fromkeys(models))
+
+
 PARSERS: dict[str, "callable[[str], list[str]]"] = {
     "pi": parse_pi_catalogue,
     "opencode": parse_opencode_catalogue,
     "devin": parse_devin_catalogue,
+    "antigravity": parse_antigravity_catalogue,
 }
 
 

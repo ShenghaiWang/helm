@@ -266,7 +266,11 @@ class AgentsMixin:
         result: list[dict[str, Any]] = []
         for runtime in runtimes.BUILTIN_RUNTIMES:
             valid, reason = self._check_command(runtime.command(interactive=True))
-            integration = integrations.get(runtime.id) if integrations is not None else None
+            integration = (
+                integrations.get(runtime.herdr_integration_name())
+                if integrations is not None
+                else None
+            )
             result.append({
                 "id": runtime.id,
                 "name": runtime.name,
@@ -384,7 +388,9 @@ class AgentsMixin:
         statuses = runtimes.herdr_integration_status()
         if statuses is None:
             return []
-        builtins = set(runtimes.builtin_runtime_ids())
+        # Matched by Herdr's own integration name, which is not always the
+        # runtime id (`antigravity-cli` is the `antigravity` runtime).
+        builtins = {runtime.herdr_integration_name() for runtime in runtimes.BUILTIN_RUNTIMES}
         return [
             {
                 "id": agent_id,

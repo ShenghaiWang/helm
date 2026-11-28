@@ -571,8 +571,8 @@ record, not a reason to carry more context.
 ## Choosing the worker's agent runtime
 
 A worker is an agent CLI. Helm ships built-in launch definitions for `claude`
-(Claude Code), `codex` (Codex CLI), `pi`, `opencode`, `cursor`, `omp`, and
-`devin` (Devin CLI), so delegation
+(Claude Code), `codex` (Codex CLI), `pi`, `opencode`, `cursor`, `omp`,
+`devin` (Devin CLI), and `antigravity` (Antigravity CLI, executable `agy`), so delegation
 needs no provider configuration. Resolve the runtime in this order and stop at the first hit —
 most specific wins, and anything stated outranks anything inferred:
 
@@ -609,7 +609,7 @@ cost. The `model-selection` domain carries the detail.
 Two bounds that do not bend: an agent is available only when its **executable is
 on `PATH`** — Herdr integrating an agent means Herdr can recognize or control it
 once running, not that Helm has a safe launch recipe, and Helm ships launch
-definitions for seven built-ins — and an agent the root **excludes** is excluded
+definitions for eight built-ins — and an agent the root **excludes** is excluded
 whatever its fit, because that is the commander's cost decision made in advance
 and recorded in the root's own `agent.exclude` preference, not a question
 fitness reasoning may reopen. A newly installed Herdr integration
@@ -628,8 +628,9 @@ Effort is *not* a property runtimes share, which is why Helm records a
 mechanism per runtime rather than assuming a flag: Claude Code takes
 `--effort` (low, medium, high, xhigh, max) and also has an in-session
 `/effort`; Codex takes a `-c model_reasoning_effort=` override with OpenAI's
-own vocabulary; pi expresses "think harder" by swapping models; opencode
-carries it inside the model id. A runtime with no effort setting of its own can still
+own vocabulary; Antigravity takes `--effort` with Claude Code's levels, though
+which ones a model offers is the model's; pi expresses "think harder" by
+swapping models; opencode carries it inside the model id. A runtime with no effort setting of its own can still
 be taught to realise one **by model**: `effort.runtimes.pi =
 model::high=<id>,low=<id>` says "high effort on pi means this model", which is
 how a runtime that expresses depth by swapping models honours the intent

@@ -508,7 +508,24 @@ class LaunchMixin:
         and write into, the notes of whoever runs sessions in that project's
         repository -- a channel between the commander's sessions and Helm's
         agents that nothing composed.
+
+        Antigravity CLI: a `trustedWorkspaces` entry naming exactly this
+        worktree. Interactive agy asks "Do you trust the contents of this
+        project?" in every directory it has not seen, every Helm worktree is
+        one, and no permission flag skips it. Its `--settings` file is
+        session-only and never saved, so this answers the question for one
+        session without writing to the commander's own settings -- unlike
+        `_pretrust_workspace`, which has to edit Claude Code's file.
         """
+        if agent_id == "antigravity":
+            if not workspace:
+                return ""
+            path = worker_dir / "antigravity-settings.json"
+            _write_private_text(
+                path,
+                json.dumps({"trustedWorkspaces": [str(canonical(workspace))]}, indent=2) + "\n",
+            )
+            return str(path)
         if agent_id != "claude":
             return ""
         excludes = _memory_files_above(workspace) if workspace else []

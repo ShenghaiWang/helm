@@ -125,9 +125,18 @@ class AgentRuntime:
     turn_start: tuple[str, ...] = ()
     turn_resume: tuple[str, ...] = ()
     session_style: str = SESSION_REPORTED
+    #: The name `herdr integration status` lists this runtime under, when it
+    #: is not the runtime's own id. Herdr names integrations after its own
+    #: agent kinds, and one of them (`antigravity-cli`) is not the id a task
+    #: names, so the mapping is recorded rather than guessed from spelling.
+    herdr_integration: str = ""
 
     def supports_turns(self) -> bool:
         return bool(self.turn_start)
+
+    def herdr_integration_name(self) -> str:
+        """The key this runtime carries in Herdr's integration inventory."""
+        return self.herdr_integration or self.id
 
     def with_model(self, model: str | None, *, interactive: bool) -> list[str]:
         command = self.command(interactive=interactive)
@@ -523,6 +532,92 @@ BUILTIN_RUNTIMES: tuple[AgentRuntime, ...] = (
         # refused until a root teaches the level -> model map with
         # `effort.runtimes.devin = model::high=<id>,low=<id>`, exactly as pi.
     ),
+    AgentRuntime(
+        id="antigravity",
+        name="Antigravity CLI",
+        # Herdr lists this agent as `antigravity-cli`, not by the id a task
+        # names, so the integration key is recorded here.
+        herdr_integration="antigravity-cli",
+        # The executable is `agy`. Every choice below was probed against agy
+        # 1.5.19 in a throwaway directory, writing to an absolute path outside
+        # the working directory -- the way `helm worker message` reaches
+        # Helm's state -- with a shell command, not a file-edit tool, because
+        # reporting, tests and commits are all shell commands.
+        #
+        # Permissions, mode by mode. `--mode accept-edits` refused in print
+        # mode: "a tool required the 'command' permission that headless mode
+        # cannot prompt for, so it was auto-denied", so it cannot run a test
+        # or a commit at all. `--mode auto` printed "--mode auto is not
+        # available for this account; continuing in the default mode" in print
+        # mode, so it cannot be relied on for the non-interactive or turn
+        # forms; interactively it did land the write, but Auto mode approves
+        # by classifier ("edits & safe commands auto-approved") and its own
+        # changelog says it still asks for some writes outside the workspace,
+        # and a question in a pane nobody watches is a deadlock. So it is
+        # `--dangerously-skip-permissions`, the same bar `dangerous`,
+        # `--force` and `--auto` clear for devin, cursor and opencode: under
+        # it the outside write landed in print, stream-json and interactive
+        # form alike.
+        #
+        # Interactive mode also asks "Do you trust the contents of this
+        # project?" in every fresh directory, and neither permission flag
+        # skips it. Trust is not inherited from a parent folder (probed), but
+        # `--settings` takes a session-only settings file that is never saved,
+        # and a `trustedWorkspaces` entry naming the exact worktree there
+        # removes the dialog -- so Helm writes that file per worker (see
+        # `_worker_settings_file`) and the commander's own settings are never
+        # touched.
+        #
+        # `-i` and `-p` each take the prompt as their own value (`-p --mode
+        # x` fails with "-p took '--mode' as its prompt"), so both sit last.
+        # `--model` and `--effort` were both confirmed accepted ahead of them,
+        # which is where `with_model` and `with_effort` put them.
+        interactive=(
+            "agy", "--settings", WORKER_SETTINGS_PLACEHOLDER,
+            "--dangerously-skip-permissions", "-i", PROMPT_PLACEHOLDER,
+        ),
+        noninteractive=(
+            "agy", "--settings", WORKER_SETTINGS_PLACEHOLDER,
+            "--dangerously-skip-permissions", "-p", PROMPT_PLACEHOLDER,
+        ),
+        # Turns: `--output-format stream-json` prints `conversation_id` in its
+        # first `init` event, and `--conversation <id>` resumed that same
+        # conversation (it recalled a codeword from the first turn). See
+        # `parse_turn_output` for the event shape.
+        turn_start=(
+            "agy", "--settings", WORKER_SETTINGS_PLACEHOLDER,
+            "--dangerously-skip-permissions", "--output-format", "stream-json",
+            "-p", PROMPT_PLACEHOLDER,
+        ),
+        turn_resume=(
+            "agy", "--settings", WORKER_SETTINGS_PLACEHOLDER,
+            "--dangerously-skip-permissions", "--output-format", "stream-json",
+            "--conversation", SESSION_PLACEHOLDER, "-p", PROMPT_PLACEHOLDER,
+        ),
+        session_style=SESSION_REPORTED,
+        # A session flag with Claude Code's vocabulary. Whether a level is on
+        # offer depends on the model, and agy says so loudly rather than
+        # dropping it: "gemini-4-hydrogen has no 'max' effort", and a model id
+        # that already names a level (`gemini-3.8-flash-low`) "conflicts with
+        # --effort=high". Both refuse the launch outright.
+        effort_mechanism=EFFORT_FLAG,
+        effort_argument="--effort",
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        # Auth is a sign-in under HOME, which survives the worker scrub; there
+        # is no status subcommand to ask. These are forwarded for roots that
+        # authenticate by environment instead: a Gemini API key, or
+        # Application Default Credentials (`AGY_ADC_AUTH`, as agy's own
+        # changelog documents it, plus the standard variable that locates ADC).
+        env_passthrough=(
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AGY_ADC_AUTH",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ),
+        # Both seen in the environment agy gives its own shell commands
+        # (names only were read). `AI_AGENT` is set too, but it is generic.
+        detect_env=("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"),
+    ),
 )
 
 _BY_ID = {runtime.id: runtime for runtime in BUILTIN_RUNTIMES}
@@ -625,11 +720,32 @@ def is_claude_model(model: str | None) -> bool:
     return False
 
 
-# family id -> classifier. One entry today; the shape is the contract, so a
-# second vendor family is a function and a line here rather than a new boundary
-# threaded through core. A root names these ids in `model.runtimes.<family>`.
+# ``gemini`` at the head of a segment (``gemini-3.8-flash-low``,
+# ``google/gemini-4-hydrogen``, ``vertex_ai:gemini-...``), or as a whole token
+# inside one (``google-gemini-...``). Token equality again, so ``geminiish``
+# matches nothing. Google's other families -- Gemma, say -- are not Gemini,
+# which is why a bare ``google`` segment is deliberately not enough.
+_GEMINI_NAME = re.compile(r"^gemini(?:[-._].*)?$")
+
+
+def is_gemini_model(model: str | None) -> bool:
+    """Report whether a model identifier names a Gemini-family model."""
+    if not model:
+        return False
+    for segment in _MODEL_SEGMENTS.split(model.strip().lower()):
+        if not segment:
+            continue
+        if _GEMINI_NAME.match(segment) or "gemini" in _PROVIDER_TOKENS.split(segment):
+            return True
+    return False
+
+
+# family id -> classifier. The shape is the contract, so another vendor family
+# is a function and a line here rather than a new boundary threaded through
+# core. A root names these ids in `model.runtimes.<family>`.
 MODEL_FAMILIES: dict[str, "Callable[[str | None], bool]"] = {
     "claude": is_claude_model,
+    "gemini": is_gemini_model,
 }
 
 
@@ -885,7 +1001,10 @@ def apply_prompt(
 _PATH_FLAGS = frozenset({"--add-dir", "--settings", "--session-id", "--resume"})
 
 
-_SESSION_KEYS = ("session_id", "sessionId", "thread_id", "threadId", "chatId", "chat_id")
+_SESSION_KEYS = (
+    "session_id", "sessionId", "thread_id", "threadId", "chatId", "chat_id",
+    "conversation_id",
+)
 
 
 def parse_turn_output(text: str) -> dict[str, Any]:
@@ -893,8 +1012,10 @@ def parse_turn_output(text: str) -> dict[str, Any]:
 
     Runtimes stream one JSON object per line. Claude Code's `result` event
     carries `session_id` and `result`; Codex's `thread.started` carries
-    `thread_id` and its last `agent_message` item the text; anything else is
-    read for the same keys. Lines that are not JSON are the agent's own
+    `thread_id` and its last `agent_message` item the text; Antigravity's
+    `init` event carries `conversation_id` and its closing
+    `{"event": "result", "result": {...}}` the `response` (or the `error`
+    a refused launch reports); anything else is read for the same keys. Lines that are not JSON are the agent's own
     words, kept as the message when nothing structured said one.
     """
     session: str | None = None
@@ -918,7 +1039,16 @@ def parse_turn_output(text: str) -> dict[str, Any]:
             if isinstance(value, str) and value:
                 session = value
         kind = item.get("type")
-        if kind == "result" and isinstance(item.get("result"), str):
+        if item.get("event") == "result" and isinstance(item.get("result"), dict):
+            outcome = item["result"]
+            value = outcome.get("conversation_id")
+            if isinstance(value, str) and value:
+                session = value
+            for key in ("response", "error"):
+                if isinstance(outcome.get(key), str) and outcome[key].strip():
+                    final = outcome[key]
+                    break
+        elif kind == "result" and isinstance(item.get("result"), str):
             final = item["result"]
         elif kind == "item.completed":
             inner = item.get("item")
@@ -947,6 +1077,8 @@ def turn_display_line(raw: str) -> str | None:
         return raw.rstrip("\n")
     if not isinstance(item, dict):
         return None
+    if item.get("event") is not None:
+        return _antigravity_display_line(item)
     kind = item.get("type")
     if kind == "assistant":
         message = item.get("message")
@@ -983,6 +1115,36 @@ def turn_display_line(raw: str) -> str | None:
             return inner["text"].strip() or None
         if isinstance(inner, dict) and inner.get("type") == "command_execution":
             return f"▶ {str(inner.get('command') or '')[:100]}"
+    return None
+
+
+def _antigravity_display_line(item: Mapping[str, Any]) -> str | None:
+    """One pane line from Antigravity's `{"event": ...}` stream, or None.
+
+    Its agent text arrives as small `text_delta` fragments, which would print
+    one ragged line each, so the pane shows tool calls as they start and the
+    whole response once the turn's `result` event carries it.
+    """
+    event = item.get("event")
+    if event == "step_update":
+        step = item.get("step_update")
+        if not isinstance(step, dict) or step.get("step_type") != "tool" or step.get("state") != "ACTIVE":
+            return None
+        name = step.get("tool_name") or "tool"
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        hint = next((value[:100] for value in params.values() if isinstance(value, str) and value), "")
+        return f"▶ {name}{': ' + hint if hint else ''}"
+    if event == "result":
+        outcome = item.get("result") if isinstance(item.get("result"), dict) else {}
+        text = next(
+            (outcome[key].strip() for key in ("response", "error")
+             if isinstance(outcome.get(key), str) and outcome[key].strip()),
+            "",
+        )
+        turns = outcome.get("num_turns")
+        closing = "■ turn finished" + (f", {turns} model turns" if isinstance(turns, int) else "")
+        return f"{text}\n{closing}" if text else closing
     return None
 
 

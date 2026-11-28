@@ -181,6 +181,149 @@ class RuntimeSelectionTests(HelmTestCase):
         # Auth is a login under HOME; no model name is ever forwarded.
         self.assertEqual(runtime.env_passthrough, ())
 
+    def test_antigravity_runtime_skips_permissions_and_keeps_the_prompt_last(self) -> None:
+        """`--dangerously-skip-permissions` is what makes `agy` usable as a worker.
+
+        Probed in print mode: `--mode accept-edits` auto-denied every shell
+        command ("headless mode cannot prompt"), and `--mode auto` was not
+        available to the account and fell back to the default mode, so neither
+        can run a worker unattended. `-i` and `-p` take the prompt as their own
+        value, so the prompt is always last and `--model`/`--effort` go ahead
+        of it. `--settings` carries the per-worker file that trusts the
+        worktree, which no permission flag does.
+        """
+        runtime = runtimes.builtin_runtime("antigravity")
+        assert runtime is not None
+        self.assertEqual(runtime.name, "Antigravity CLI")
+        base = [
+            "agy", "--settings", runtimes.WORKER_SETTINGS_PLACEHOLDER,
+            "--dangerously-skip-permissions",
+        ]
+        self.assertEqual(
+            runtime.command(interactive=True), [*base, "-i", runtimes.PROMPT_PLACEHOLDER]
+        )
+        self.assertEqual(
+            runtime.command(interactive=False), [*base, "-p", runtimes.PROMPT_PLACEHOLDER]
+        )
+        prompt = "assignment prompt"
+        self.assertEqual(
+            runtimes.apply_prompt(
+                runtime.with_model("gemini-4-hydrogen", interactive=True), prompt,
+                worker_settings="/state/workers/w1/antigravity-settings.json",
+            ),
+            [
+                "agy", "--model", "gemini-4-hydrogen",
+                "--settings", "/state/workers/w1/antigravity-settings.json",
+                "--dangerously-skip-permissions", "-i", prompt,
+            ],
+        )
+        # No settings file: the flag goes with it rather than taking the next
+        # argument as its value.
+        self.assertEqual(
+            runtimes.apply_prompt(runtime.with_model("gemini-4-hydrogen", interactive=False), prompt),
+            ["agy", "--model", "gemini-4-hydrogen", "--dangerously-skip-permissions", "-p", prompt],
+        )
+        # Effort is a session flag with Claude Code's vocabulary, placed after
+        # argv[0] like the model, so neither can swallow the prompt.
+        self.assertEqual(runtime.effort_mechanism, runtimes.EFFORT_FLAG)
+        self.assertEqual(runtime.effort_argument, "--effort")
+        self.assertEqual(runtime.effort_levels, ("low", "medium", "high", "xhigh", "max"))
+        self.assertTrue(runtime.accepts_effort("xhigh"))
+        self.assertFalse(runtime.accepts_effort("minimal"))
+        command = runtime.with_effort(runtime.with_model("gemini-4-hydrogen", interactive=False), "high")
+        self.assertEqual(command[:5], ["agy", "--effort", "high", "--model", "gemini-4-hydrogen"])
+        self.assertEqual(command[-2:], ["-p", runtimes.PROMPT_PLACEHOLDER])
+        # Herdr lists it as `antigravity-cli`, not by the runtime id.
+        self.assertEqual(runtime.herdr_integration_name(), "antigravity-cli")
+        self.assertEqual(runtimes.builtin_runtime("claude").herdr_integration_name(), "claude")
+        # Credentials by environment only for roots that use it; never a model.
+        self.assertIn("GEMINI_API_KEY", runtime.env_passthrough)
+        self.assertFalse(any("MODEL" in name for name in runtime.env_passthrough))
+        self.assertEqual(
+            runtimes.detect_runtime({"ANTIGRAVITY_AGENT": "1"}).id, "antigravity"
+        )
+
+    def test_antigravity_turns_start_and_resume_one_conversation(self) -> None:
+        """`--output-format stream-json` reports `conversation_id`, and
+        `--conversation <id>` resumed it: both were run, not inferred."""
+        runtime = runtimes.builtin_runtime("antigravity")
+        assert runtime is not None
+        self.assertTrue(runtime.supports_turns())
+        self.assertEqual(runtime.session_style, runtimes.SESSION_REPORTED)
+        self.assertEqual(runtime.turn_start[-2:], ("-p", runtimes.PROMPT_PLACEHOLDER))
+        self.assertIn("stream-json", runtime.turn_start)
+        resume = list(runtime.turn_resume)
+        self.assertEqual(resume[resume.index("--conversation") + 1], runtimes.SESSION_PLACEHOLDER)
+        self.assertEqual(resume[-2:], ["-p", runtimes.PROMPT_PLACEHOLDER])
+
+        # The shape agy streams, trimmed: an init event, step updates whose
+        # text arrives as fragments, and a closing result.
+        stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "conv-1", "init": {"model": "m"}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": "conv-1", "step_type": "tool", "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": "helm worker message"}},
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": "conv-1", "step_type": "agent_response",
+                "state": "ACTIVE", "text_delta": "Do",
+            }}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "conv-1", "status": "SUCCESS",
+                "response": "Done.\n", "num_turns": 2,
+            }}),
+        ])
+        parsed = runtimes.parse_turn_output(stream)
+        self.assertEqual(parsed, {"session_id": "conv-1", "text": "Done.\n"})
+        shown = [runtimes.turn_display_line(line) for line in stream.splitlines()]
+        self.assertEqual(shown[0], None)
+        self.assertEqual(shown[1], "▶ run_command: helm worker message")
+        self.assertEqual(shown[2], None)
+        self.assertEqual(shown[3], "Done.\n■ turn finished, 2 model turns")
+
+        # A refused launch reports its reason as `error`, which becomes the
+        # turn's text rather than an empty record.
+        refused = json.dumps({"event": "result", "result": {
+            "conversation_id": "", "status": "ERROR", "response": "",
+            "error": "gemini-4-hydrogen has no \"max\" effort",
+        }})
+        self.assertEqual(
+            runtimes.parse_turn_output(refused),
+            {"session_id": None, "text": "gemini-4-hydrogen has no \"max\" effort"},
+        )
+
+    def test_antigravity_worker_settings_trust_exactly_the_worktree(self) -> None:
+        """Interactive agy asks whether it may trust every fresh directory.
+
+        The answer travels in a session-only `--settings` file naming exactly
+        the worktree -- never a parent (trust was probed not to inherit) --
+        so nothing is written into the commander's own settings.
+        """
+        helm_root = self._runtime_root("agy-settings")
+        coordinator = Coordinator(StateStore(helm_root / "state", helm_root=helm_root))
+        worker_dir = Path(self.temp.name) / "agy-worker"
+        worker_dir.mkdir()
+        workspace = Path(self.temp.name) / "agy-worktree"
+        workspace.mkdir()
+        path = coordinator._worker_settings_file(worker_dir, "w1", "antigravity", workspace)
+        self.assertEqual(Path(path).parent, worker_dir)
+        self.assertEqual(
+            json.loads(Path(path).read_text()),
+            {"trustedWorkspaces": [str(workspace.resolve())]},
+        )
+        self.assertEqual((Path(path).stat().st_mode & 0o777), 0o600)
+        # Turns carry the same file: the dialog is not what a turn needs, but
+        # the flag is in every argv and an empty value would drop it silently.
+        turn_path = coordinator._worker_settings_file(
+            worker_dir, "w1", "antigravity", workspace, watch_hook=False
+        )
+        self.assertEqual(json.loads(Path(turn_path).read_text())["trustedWorkspaces"], [str(workspace.resolve())])
+        # Without a workspace there is nothing to trust, and no file.
+        self.assertEqual(coordinator._worker_settings_file(worker_dir, "w1", "antigravity"), "")
+        # Runtimes without such a file still get none.
+        self.assertEqual(coordinator._worker_settings_file(worker_dir, "w1", "codex", workspace), "")
+
     def test_opencode_runtime_auto_approves_and_keeps_the_prompt_last(self) -> None:
         """A reviewer that cannot report is worse than no reviewer.
 
@@ -378,6 +521,28 @@ class RuntimeSelectionTests(HelmTestCase):
         for model in others:
             with self.subTest(model=model):
                 self.assertFalse(runtimes.is_claude_model(model))
+
+    def test_gemini_ids_are_classified_in_every_spelling_and_nothing_else_is(self) -> None:
+        """The ids `agy models` lists, and the gateway spellings of them."""
+        gemini = [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash-low",
+            "google/gemini-4-hydrogen-high",
+            "openrouter/google/gemini-2.5-pro",
+            "vertex_ai:gemini-3.8-flash",
+            "azure/google-gemini-3",
+            "GEMINI-4-HYDROGEN",
+        ]
+        for model in gemini:
+            with self.subTest(model=model):
+                self.assertTrue(runtimes.is_gemini_model(model))
+                self.assertEqual(runtimes.model_families(model), ("gemini",))
+        # agy also lists non-Gemini models, which stay in their own family.
+        self.assertEqual(runtimes.model_families("claude-sonnet-4-6"), ("claude",))
+        for model in ["gpt-oss-120b-medium", "google/gemma-3", "geminiish-1", "ungemini", "", None]:
+            with self.subTest(model=model):
+                self.assertFalse(runtimes.is_gemini_model(model))
+        self.assertIn("gemini", runtimes.model_family_ids())
 
     CLAUDE_ONLY = {"model": {"runtimes": {"claude": ["claude"]}}}
 
@@ -832,7 +997,8 @@ class RuntimeSelectionTests(HelmTestCase):
         with mock.patch.dict(os.environ, env):
             report = {entry["id"]: entry for entry in coordinator.agent_availability()}
         self.assertEqual(
-            set(report), {"claude", "codex", "pi", "opencode", "omp", "cursor", "devin"}
+            set(report),
+            {"claude", "codex", "pi", "opencode", "omp", "cursor", "devin", "antigravity"},
         )
         self.assertTrue(report["claude"]["available"])
         self.assertTrue(report["claude"]["detected"])
@@ -850,6 +1016,7 @@ class RuntimeSelectionTests(HelmTestCase):
             "claude: current (v7) (/Users/test/.claude/hooks/herdr-agent-state.sh)\n"
             "copilot: current (v2) (/Users/test/.copilot/hooks/herdr-agent-state.sh)\n"
             "kimi: not installed (/Users/test/.kimi-code/hooks/herdr-agent-state.sh)\n"
+            "antigravity-cli: current (v4) (/Users/test/.gemini/hooks/herdr-agent-state.sh)\n"
         )
         self.assertEqual(statuses["claude"], "current")
         self.assertEqual(statuses["copilot"], "current")
@@ -863,6 +1030,10 @@ class RuntimeSelectionTests(HelmTestCase):
             report = {entry["id"]: entry for entry in coordinator.agent_availability()}
         self.assertEqual(report["claude"]["herdr_integration"], "current")
         self.assertTrue(report["claude"]["herdr_integrated"])
+        # Herdr's `antigravity-cli` is the `antigravity` runtime: recognised
+        # on the built-in row, not reported as a Herdr-only integration.
+        self.assertEqual(report["antigravity"]["herdr_integration"], "current")
+        self.assertTrue(report["antigravity"]["herdr_integrated"])
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output), mock.patch.dict(os.environ, env), mock.patch(
@@ -871,7 +1042,9 @@ class RuntimeSelectionTests(HelmTestCase):
             self.assertEqual(cli.main(["--root", str(helm_root), "agent", "check"]), 0)
         text = output.getvalue()
         self.assertIn("claude (Claude Code) [built-in, available, herdr=current]", text)
-        self.assertIn("Herdr integrations not in Helm's built-ins: copilot (Herdr-only)", text)
+        self.assertIn("Herdr integrations not in Helm's built-ins: copilot (Herdr-only)\n", text)
+        self.assertIn("antigravity (Antigravity CLI) [built-in, unavailable, herdr=current]", text)
+        self.assertNotIn("antigravity-cli (Herdr-only)", text)
         self.assertNotIn("/Users/test", text)
 
     def test_a_reviewer_is_never_the_agent_that_wrote_the_code(self) -> None:

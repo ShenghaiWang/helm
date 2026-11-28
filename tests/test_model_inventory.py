@@ -124,6 +124,20 @@ class CatalogueParsingTests(HelmTestCase):
         ids = models.parse_devin_catalogue(_devin_output())
         self.assertEqual(ids, ["example-fam-low", "example-fam-high", "other-fam-medium"])
 
+    def test_antigravity_rows_parse_into_exact_model_ids(self) -> None:
+        """`agy models` prints `<id>\\t<display name>` after a progress line."""
+        output = (
+            "Fetching available models...\n"
+            "example-fam-high\tExample Fam (High)\n"
+            "example-fam-low\tExample Fam (Low)\n"
+            "bad!id\tRejected\n"
+            "example-fam-high\trepeated row\n"
+        )
+        self.assertEqual(
+            models.parse_antigravity_catalogue(output), ["example-fam-high", "example-fam-low"]
+        )
+        self.assertEqual(models.catalogue_command("antigravity"), ("agy", "models"))
+
     def test_opencode_lines_parse_into_exact_model_ids(self) -> None:
         ids = models.parse_opencode_catalogue(_opencode_output())
         self.assertEqual(
@@ -657,7 +671,7 @@ class SelectionContextTests(HelmTestCase):
             evidence = coordinator.model_selection_evidence()
         self.assertEqual(
             launchable_requested[-1],
-            {"claude", "codex", "omp", "cursor", "devin"},
+            {"claude", "codex", "omp", "cursor", "devin", "antigravity"},
             "exclusions prune first",
         )
         self.assertEqual(evidence["free_evidence"], [])

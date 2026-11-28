@@ -8,7 +8,8 @@ own answers to those questions live.
 
 Helm ships launch definitions for `claude` (Claude Code), `codex` (Codex
 CLI), `pi`, `opencode`, `cursor` (Cursor CLI, whose executable is
-`cursor-agent`), `omp` (Oh My Pi), and `devin` (Devin CLI); each contributes only an executable,
+`cursor-agent`), `omp` (Oh My Pi), `devin` (Devin CLI), and `antigravity`
+(Antigravity CLI, whose executable is `agy`); each contributes only an executable,
 the argv that hands it one prompt, and the credential variables that runtime
 reads. See [`helm/runtimes.py`](../helm/runtimes.py) for the table. A runtime
 is available when its executable is actually on `PATH` — a name alone never
@@ -125,8 +126,9 @@ preference; unset means the runtime's own default.
 Effort is not a property runtimes share, so Helm records a mechanism per
 runtime rather than assuming a flag: Claude Code takes `--effort` (low,
 medium, high, xhigh, max); Codex takes a `-c model_reasoning_effort=`
-override with OpenAI's own vocabulary; pi expresses "think harder" by
-swapping models; opencode carries it inside the model id. A runtime with no
+override with OpenAI's own vocabulary; Antigravity takes `--effort` with
+Claude Code's levels, and refuses at launch a level the chosen model does not
+offer; pi expresses "think harder" by swapping models; opencode carries it inside the model id. A runtime with no
 effort setting of its own can be taught to realise one **by model**:
 `effort.runtimes.pi = model::high=<id>,low=<id>` says "high effort on pi means
 this model". Where a task states both a model and an effort that would swap
