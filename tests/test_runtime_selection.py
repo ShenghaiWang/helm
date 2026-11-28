@@ -282,6 +282,11 @@ class RuntimeSelectionTests(HelmTestCase):
         self.assertEqual(shown[2], None)
         self.assertEqual(shown[3], "Done.\n■ turn finished, 2 model turns")
 
+        # A line carrying both `event` and `type` is not Antigravity's shape,
+        # so it keeps the type-based display rather than vanishing.
+        both = json.dumps({"event": "x", "type": "result", "num_turns": 3})
+        self.assertEqual(runtimes.turn_display_line(both), "■ turn finished, 3 model turns")
+
         # A refused launch reports its reason as `error`, which becomes the
         # turn's text rather than an empty record.
         refused = json.dumps({"event": "result", "result": {

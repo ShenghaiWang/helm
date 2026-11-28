@@ -538,18 +538,20 @@ BUILTIN_RUNTIMES: tuple[AgentRuntime, ...] = (
         # Herdr lists this agent as `antigravity-cli`, not by the id a task
         # names, so the integration key is recorded here.
         herdr_integration="antigravity-cli",
-        # The executable is `agy`. Every choice below was probed against agy
-        # 1.5.19 in a throwaway directory, writing to an absolute path outside
-        # the working directory -- the way `helm worker message` reaches
-        # Helm's state -- with a shell command, not a file-edit tool, because
-        # reporting, tests and commits are all shell commands.
+        # The executable is `agy`. Every choice below is provenance, not a
+        # permanent fact: it was probed against agy 1.5.x in a throwaway
+        # directory, writing to an absolute path outside the working directory
+        # -- the way `helm worker message` reaches Helm's state -- with a shell
+        # command, not a file-edit tool, because reporting, tests and commits
+        # are all shell commands. Re-probe on upgrade.
         #
-        # Permissions, mode by mode. `--mode accept-edits` refused in print
-        # mode: "a tool required the 'command' permission that headless mode
-        # cannot prompt for, so it was auto-denied", so it cannot run a test
-        # or a commit at all. `--mode auto` printed "--mode auto is not
-        # available for this account; continuing in the default mode" in print
-        # mode, so it cannot be relied on for the non-interactive or turn
+        # Permissions, mode by mode. In that probe `--mode accept-edits`
+        # refused in print mode: "a tool required the 'command' permission
+        # that headless mode cannot prompt for, so it was auto-denied", so it
+        # could not run a test or a commit at all. `--mode auto` was
+        # unavailable on the probing account in print mode ("continuing in
+        # the default mode"), and availability is per account, so it cannot be
+        # relied on for the non-interactive or turn
         # forms; interactively it did land the write, but Auto mode approves
         # by classifier ("edits & safe commands auto-approved") and its own
         # changelog says it still asks for some writes outside the workspace,
@@ -596,10 +598,11 @@ BUILTIN_RUNTIMES: tuple[AgentRuntime, ...] = (
         ),
         session_style=SESSION_REPORTED,
         # A session flag with Claude Code's vocabulary. Whether a level is on
-        # offer depends on the model, and agy says so loudly rather than
-        # dropping it: "gemini-4-hydrogen has no 'max' effort", and a model id
-        # that already names a level (`gemini-3.8-flash-low`) "conflicts with
-        # --effort=high". Both refuse the launch outright.
+        # offer depends on the model, and in the probe agy said so loudly
+        # rather than dropping it: one model "has no 'max' effort", and a
+        # model id that already names a level "conflicts with --effort=high".
+        # Both refused the launch outright. Which models offer which levels
+        # changes with the catalogue, so none is recorded here.
         effort_mechanism=EFFORT_FLAG,
         effort_argument="--effort",
         effort_levels=("low", "medium", "high", "xhigh", "max"),
@@ -1077,7 +1080,9 @@ def turn_display_line(raw: str) -> str | None:
         return raw.rstrip("\n")
     if not isinstance(item, dict):
         return None
-    if item.get("event") is not None:
+    # Antigravity's stream is keyed by `event` and carries no `type`; a line
+    # with both belongs to the type-based shapes below.
+    if item.get("event") is not None and "type" not in item:
         return _antigravity_display_line(item)
     kind = item.get("type")
     if kind == "assistant":
