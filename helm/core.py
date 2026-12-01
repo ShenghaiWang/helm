@@ -129,7 +129,7 @@ from .git import (
     base_after_merges,
 )
 from .discovery import _discovery_settings, _launch_runtime_id, _parse_frontmatter
-from .policy import CORE_SAFETY_RULES
+from .policy import CORE_SAFETY_RULES, ROLE_RULES, core_safety_rules
 from .launching import (
     _TRUST_CONFIGS,
     _command_executable_available,

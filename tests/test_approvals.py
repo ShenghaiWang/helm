@@ -17,6 +17,8 @@ from helm import cli
 from helm.core import (
     CORE_SAFETY_RULES,
     PROTECTED_ACTIONS,
+    ROLE_RULES,
+    core_safety_rules,
     Coordinator,
     HelmError,
     SafetyError,
@@ -76,11 +78,54 @@ class ApprovalTests(HelmTestCase):
         (out / "render.bin").write_text(text, encoding="utf-8")
 
     def test_core_safety_rules_require_delegation_and_project_isolation(self) -> None:
-        rules = CORE_SAFETY_RULES.lower()
+        rules = core_safety_rules("worker").lower()
         self.assertIn("delegated worker", rules)
         self.assertIn("do not delegate it onward", rules)
         self.assertIn("keep this project's knowledge isolated", rules)
         self.assertIn("never import another project's", rules)
+
+    def test_each_role_reads_its_own_identity_above_one_shared_rule_set(self) -> None:
+        # A lead used to open on "do the work here, do not delegate it onward"
+        # directly above a brief forbidding it to do the work.
+        self.assertNotIn("delegated worker", CORE_SAFETY_RULES)
+        self.assertNotIn("do not delegate it onward", CORE_SAFETY_RULES)
+        identities = {
+            "worker": "delegated worker",
+            "foreman": "You are a task lead",
+            "reviewer": "independent reviewer",
+        }
+        self.assertEqual(set(ROLE_RULES), set(identities))
+        body = CORE_SAFETY_RULES.split("\n", 1)[1]
+        for role, identity in identities.items():
+            rules = core_safety_rules(role)
+            self.assertTrue(rules.startswith(CORE_SAFETY_RULES.split("\n", 1)[0] + "\n- "))
+            self.assertIn(identity, rules.split("- Work only in the assigned project")[0])
+            self.assertTrue(rules.endswith(body), role)
+            for other, other_identity in identities.items():
+                if other != role:
+                    self.assertNotIn(other_identity, rules, (role, other))
+        self.assertIn("do not do the work yourself", core_safety_rules("foreman"))
+        self.assertIn("no task worktree", core_safety_rules("foreman"))
+        self.assertIn("read-only", core_safety_rules("reviewer"))
+        self.assertEqual(core_safety_rules(None), core_safety_rules("worker"))
+
+        root = self.repo("roles")
+        project = self.coordinator.register_project("Roles", str(root), project_id="roles")
+        lead = self.coordinator.create_foreman_task(project["id"])
+        composed = self.coordinator._context(project, lead, "w-lead")
+        self.assertEqual(composed["safety_rules"]["content"], core_safety_rules("foreman"))
+        self.assertEqual(composed["context_sections"][0]["content"], core_safety_rules("foreman"))
+        self.assertNotIn("delegated worker", composed["safety_rules"]["content"])
+
+        reviewing = self.coordinator._worker_prompt(
+            project, {**lead, "role": "reviewer", "brief": "review it"}, Path("c.json")
+        )
+        self.assertIn("independent reviewer", reviewing)
+        self.assertNotIn("work only in the assigned worktree", reviewing)
+        ticketed = self.coordinator._worker_prompt(
+            project, {**lead, "ticket": "ABC-12"}, Path("c.json")
+        )
+        self.assertTrue(ticketed.startswith("You are the task lead for ABC-12 in project roles"))
 
     def test_deleting_inside_the_assigned_worktree_is_work_not_a_protected_action(
         self,
@@ -102,10 +147,14 @@ class ApprovalTests(HelmTestCase):
         )
         composed = json.loads(Path(worker["context_file"]).read_text(encoding="utf-8"))
         rules = self._flat(composed["safety_rules"]["content"])
-        self.assertEqual(composed["safety_rules"]["content"], CORE_SAFETY_RULES)
+        self.assertEqual(composed["safety_rules"]["content"], core_safety_rules("worker"))
 
         # In scope: the work itself, stated so a worker does not ask.
-        self.assertIn("removing files inside your assigned worktree", rules)
+        self.assertIn(
+            "If your role has a task worktree, creating, editing, renaming, "
+            "moving, and removing files inside it",
+            rules,
+        )
         self.assertIn("is ordinary implementation work", rules)
         self.assertIn("a temporary file you made for this task", rules)
         # Out of scope: unchanged, and still explicitly a human's.
