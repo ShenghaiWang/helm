@@ -23,11 +23,13 @@ import contextlib
 import hashlib
 import re
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from ..errors import HelmError, SafetyError
-from ..git import _git, shed_adopted_refs
+from ..git import _git, base_after_merges, shed_adopted_refs
 from ..paths import _file_digest, canonical, inside
 from ..values import (
     DELIVERED_TASK_STATES,
@@ -61,6 +63,122 @@ def _stamp_epoch(value: Any) -> float | None:
         return _dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+#: A merge-time rebase replays reviewed commits and nothing else: no project
+#: hook runs, no other branch is dragged along by rebase.updateRefs, and no
+#: fixup! commit is silently squashed into its target.
+_REPLAY_CONFIG = (
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "rebase.updateRefs=false",
+    "-c", "rebase.autoSquash=false",
+    "-c", "commit.gpgsign=false",
+)
+#: One diff rendering for both sides of the comparison, whatever the
+#: commander's own git configuration says about colour, renames or drivers.
+_PATCH_DIFF = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
+
+
+def _git_bytes(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args], input=stdin, capture_output=True
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode(errors="replace").strip() or "git command failed"
+        raise HelmError(detail)
+    return proc.stdout
+
+
+def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(cwd), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _pinned_review_base(cwd: Path, task: dict[str, Any], revision: str) -> str | None:
+    """The task's pinned cut point, when it is the base its review diffed from."""
+    pinned = str(task.get("base_revision") or "").strip()
+    if not pinned:
+        return None
+    commit = _git(cwd, "rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}", check=False)
+    if not commit or not _is_ancestor(cwd, commit, revision):
+        return None
+    if base_after_merges(cwd, task, commit):
+        return None
+    return commit
+
+
+def _patch_fingerprint(cwd: Path, base: str, tip: str) -> dict[str, Any]:
+    """What `base..tip` changes, independent of where it sits.
+
+    Per-commit and whole-range `git patch-id --stable` are what a rebase
+    must preserve. patch-id ignores whitespace, so the exact range diff is
+    also digested with only its positions removed (blob ids and hunk line
+    numbers), which are the parts a moved base legitimately changes.
+    """
+    log = _git_bytes(cwd, "log", "--reverse", "-p", "--binary", *_PATCH_DIFF, "--format=commit %H", f"{base}..{tip}")
+    commits = [
+        line.split()[0].decode()
+        for line in _git_bytes(cwd, "patch-id", "--stable", stdin=log).splitlines()
+    ]
+    diff = _git_bytes(cwd, "diff", "--binary", *_PATCH_DIFF, base, tip)
+    whole = _git_bytes(cwd, "patch-id", "--stable", stdin=diff).split()
+    positionless = re.sub(rb"(?m)^index [^\n]*\n", b"", diff)
+    positionless = re.sub(rb"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", b"@@", positionless)
+    return {
+        "count": int(_git(cwd, "rev-list", "--count", f"{base}..{tip}")),
+        "commit_patch_ids": commits,
+        "patch_id": whole[0].decode() if whole else "",
+        "diff_sha256": hashlib.sha256(positionless).hexdigest(),
+    }
+
+
+def _ignored_collisions(cwd: Path, tip: str) -> list[str]:
+    """Ignored untracked files in `cwd` at a path `tip` tracks, which `read-tree -u` would overwrite."""
+    # On a case-insensitive checkout `Foo` and `foo` are one file.
+    fold = str.casefold if _git(cwd, "config", "--bool", "core.ignorecase", check=False) == "true" else str
+    tracked = {fold(path) for path in _git(cwd, "ls-tree", "-r", "--name-only", tip).splitlines()}
+    tracked_dirs = {str(parent) for path in tracked for parent in Path(path).parents}
+    ignored = _git(cwd, "ls-files", "-o", "-i", "--exclude-standard").splitlines()
+    return [
+        path for path in ignored
+        if fold(path) in tracked or fold(path) in tracked_dirs
+        or any(str(parent) in tracked for parent in Path(fold(path)).parents)
+    ]
+
+
+def _replay_onto(cwd: Path, onto: str, old_base: str, tip: str) -> str | None:
+    """Rebase `old_base..tip` onto `onto` in a scratch worktree; the new tip, or None on conflict.
+
+    No ref and no task worktree moves here, so a crash or a conflict leaves
+    the reviewed branch exactly as it was; the worst residue is a stale
+    scratch registration under the system temp directory.
+    """
+    config = _REPLAY_CONFIG
+    if _git(cwd, "var", "GIT_COMMITTER_IDENT", check=False) == "":
+        config += ("-c", "user.name=Helm", "-c", "user.email=helm@localhost")
+    scratch = Path(tempfile.mkdtemp(prefix="helm-rebase-"))
+    tree = scratch / "tree"
+    try:
+        _git(cwd, *config, "worktree", "add", "--quiet", "--detach", str(tree), tip)
+        replay = subprocess.run(
+            ["git", "-C", str(tree), *config, "rebase", "--quiet", "--onto", onto, old_base],
+            capture_output=True, text=True,
+        )
+        if replay.returncode == 0:
+            return _git(tree, "rev-parse", "HEAD")
+        conflicted = _git(tree, "diff", "--name-only", "--diff-filter=U", check=False)
+        _git(tree, "rebase", "--abort", check=False)
+        if conflicted:
+            return None
+        raise HelmError(
+            "rebase failed without a conflict: "
+            + (replay.stderr.strip() or replay.stdout.strip() or "no detail from git")
+        )
+    finally:
+        _git(cwd, "worktree", "remove", "--force", str(tree), check=False)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 class ProtectionMixin:
@@ -723,6 +841,24 @@ class ProtectionMixin:
         if current.get("result"):
             return "duplicate", current
         return "bound", current
+
+    def _record_review_base(self, task_id: str, review_tip: str, review_base: str) -> str:
+        """Record the commit a review round of `task_id` diffed `review_tip` from.
+
+        Only the review knows what its reviewer was shown: `review_base...tip`,
+        whose left side is the merge-base taken here, at review time. Approval
+        reads it back rather than re-deriving it from refs that may have moved
+        since. Keyed by the reviewed commit; a later review of the same commit
+        replaces the earlier one.
+        """
+        with self.store.locked() as data:
+            task = self._task(data, task_id)
+            self._require_review_driver(data, task_id, "recording what a review diffed")
+            base = _git(
+                Path(task["workspace"]), "merge-base", review_base, review_tip, check=False
+            ).strip()
+            task.setdefault("review_bases", {})[review_tip] = base or None
+            return base
 
     def _open_review_round(self, reviewer_task_id: str, review_tip: str) -> dict[str, Any]:
         """Hand a kept reviewer its next round: one new, immutable commit.
@@ -1907,6 +2043,22 @@ class ProtectionMixin:
             revision = _git(workspace, "rev-parse", "HEAD")
             branch_tip = _git(workspace, "rev-parse", f"refs/heads/{task['branch']}")
             tree = _git(workspace, "rev-parse", "HEAD^{tree}")
+            # What the reviewer was shown, recorded so `--rebase` replays
+            # exactly that range and nothing below it. Only the pinned cut
+            # point is known without re-reading refs: it is fixed at task
+            # creation, so while it is an ancestor of the approved revision
+            # and nothing advanced the review past it, the review diffed
+            # `base_revision..revision`. Every other resolution is a
+            # merge-base of live refs, which a reset between review and
+            # approval moves, widening the range over a commit the review
+            # never showed. Those record no base, and `--rebase` refuses.
+            review_base = _pinned_review_base(workspace, task, revision)
+            if review_base != (task.get("review_bases") or {}).get(revision):
+                review_base = None
+            reviewed_fingerprint = None
+            if review_base:
+                with contextlib.suppress(HelmError):
+                    reviewed_fingerprint = _patch_fingerprint(workspace, review_base, revision)
             task["approval"] = {
                 "approved_at": now(),
                 "note": _safe_text(note),
@@ -1915,6 +2067,8 @@ class ProtectionMixin:
                 "branch_tip": branch_tip,
                 "revision": revision,
                 "tree": tree,
+                "review_base": review_base,
+                "reviewed_fingerprint": reviewed_fingerprint,
                 # Which authority approved this: a person answering now, or a
                 # standing grant they wrote earlier. Both are recorded; the
                 # binding to revision and tree is identical either way.
@@ -2196,7 +2350,7 @@ class ProtectionMixin:
                 continue
             kept.append(line)
         return "\n".join(kept)
-    def merge_task(self, task_id: str) -> dict[str, Any]:
+    def merge_task(self, task_id: str, *, rebase: bool = False) -> dict[str, Any]:
         self.authority("merging a task branch")
         with self.store.locked() as data:
             task = self._task(data, task_id)
@@ -2208,6 +2362,7 @@ class ProtectionMixin:
                 raise SafetyError("merge requires an explicit helm task approve command")
             self._require_terminal_worker(data, task, "merge", require_completed=True)
             workspace = self._verify_workspace_record(data, project, task)
+            self._settle_pending_rebase(data, project, task, workspace)
             approval = task["approval"]
             current_revision = _git(workspace, "rev-parse", "HEAD")
             current_branch_tip = _git(workspace, "rev-parse", f"refs/heads/{task['branch']}")
@@ -2252,6 +2407,15 @@ class ProtectionMixin:
             ahead = _git(root, "rev-list", "--count", f"{task['base_branch']}..{task['branch']}")
             if ahead == "0":
                 raise SafetyError("worker branch has no commit to merge")
+            base_tip = _git(root, "rev-parse", f"refs/heads/{task['base_branch']}")
+            if not _is_ancestor(root, base_tip, current_revision):
+                if not rebase:
+                    raise SafetyError(
+                        f"refusing merge: {task['base_branch']} moved on after {task['branch']} was cut, "
+                        "so it cannot fast-forward. To replay the approved commits onto it, kept only "
+                        f"if the patch is unchanged: helm task merge {task_id} --rebase"
+                    )
+                self._rebase_approved_task(data, project, task, workspace, base_tip)
             _git(root, "merge", "--ff-only", task["branch"])
             task["status"] = "merged"
             task["merged_at"] = now()
@@ -2295,6 +2459,193 @@ class ProtectionMixin:
             with contextlib.suppress(HelmError, SafetyError, OSError):
                 self.cleanup_task(task_id, delete_branch=True)
         return task
+    def _rebase_approved_task(
+        self,
+        data: dict[str, Any],
+        project: dict[str, Any],
+        task: dict[str, Any],
+        workspace: Path,
+        base_tip: str,
+    ) -> None:
+        """Replay an approved branch onto a moved base, keeping the approval only for the same patch.
+
+        Runs under the state lock with a clean workspace whose branch still
+        matches the approval. The replay happens in a scratch worktree, so a
+        conflict or a changed patch refuses with the branch untouched. The
+        intent is saved before the branch moves, which is what lets
+        `_settle_pending_rebase` finish a move that a crash interrupted.
+        """
+        task_id, base, branch = task["id"], task["base_branch"], task["branch"]
+        # The binding check just proved HEAD is the approved revision; an
+        # older approval record may carry only `branch_tip`.
+        reviewed = _git(workspace, "rev-parse", "HEAD")
+        next_step = f'helm task continue {task_id} --state-changing --brief "rebase onto {base}"'
+        unchanged = f"nothing was rebased, and the approval still covers {reviewed[:10]}"
+        shape = _safe_text(task.get("shape") or "standard")
+        if (
+            shape_policy(task).get("evidence_required")
+            or (shape == "standard" and self.preferences().evidence_standard == "require")
+            or (shape != "small" and project.get("checks"))
+        ):
+            raise SafetyError(
+                f"refusing --rebase: task is shaped {shape}, and its approval stands on suite evidence "
+                f"recorded for {reviewed[:10]}. A rebased tip is a new revision that needs fresh suite "
+                f"evidence of its own, which a merge cannot produce, so {unchanged}. Rebase it in a "
+                f"round that records that evidence: {next_step}; then helm task evidence and "
+                f"helm task approve {task_id}"
+            )
+        # Only the range the reviewer was shown may move: from the base its
+        # diff was taken against (or the base a verified rebase already put it
+        # on) to the approved revision. Nothing about that base is re-derived
+        # from refs, which a force-push rewrites; instead the new base must
+        # still contain all of it. A base rewritten anywhere below that point
+        # -- before approval, after it, or after a round rebased onto it --
+        # dropped something the reviewed range sits on, and replaying would
+        # carry that commit back in under this approval.
+        approval = task["approval"]
+        old_base = approval.get("rebased_onto") or approval.get("review_base") or ""
+        fingerprint = approval.get("reviewed_fingerprint")
+        if not (old_base and fingerprint):
+            raise SafetyError(
+                f"refusing --rebase: this task's review base is not pinned to a review recorded for "
+                f"this revision, so the reviewed range "
+                f"cannot be told apart from {base}; {unchanged}. Rebase it in a --state-changing "
+                f"round and re-approve: {next_step}; then helm task approve {task_id}"
+            )
+        if not (_is_ancestor(workspace, old_base, base_tip) and _is_ancestor(workspace, old_base, reviewed)):
+            raise SafetyError(
+                f"refusing --rebase: {base} was rewritten under {branch}, so it no longer contains "
+                f"the base {old_base[:10]} the reviewed commits were reviewed against; "
+                f"{unchanged}. Rebase it in a round and re-approve: {next_step}; "
+                f"then helm task approve {task_id}"
+            )
+        if _git(workspace, "rev-list", "--merges", f"{old_base}..{reviewed}"):
+            raise SafetyError(
+                f"refusing --rebase: {branch} contains merge commits, which a replay would flatten; "
+                f"{unchanged}. Rebase it in a round: {next_step}"
+            )
+        new_tip = _replay_onto(workspace, base_tip, old_base, reviewed)
+        if new_tip is None:
+            raise SafetyError(
+                f"refusing --rebase: replaying {branch} onto {base} ({base_tip[:10]}) conflicts; "
+                f"{unchanged}. Resolve it in a round: {next_step}"
+            )
+        replayed = _patch_fingerprint(workspace, base_tip, new_tip)
+        if replayed != fingerprint:
+            changed = ", ".join(key for key in fingerprint if fingerprint[key] != replayed.get(key))
+            raise SafetyError(
+                f"refusing --rebase: replayed onto {base} ({base_tip[:10]}), {branch} no longer carries "
+                f"the patch that was reviewed ({changed} differ); {unchanged}. Rebase it in a "
+                f"reviewed round: {next_step}"
+            )
+        task["approval"]["pending_rebase"] = {
+            "from": reviewed,
+            "onto": base_tip,
+            "new_tip": new_tip,
+            "fingerprint": replayed,
+            "at": now(),
+        }
+        self.store.save(data)
+        self._settle_pending_rebase(data, project, task, workspace, forward=True)
+    def _settle_pending_rebase(
+        self,
+        data: dict[str, Any],
+        project: dict[str, Any],
+        task: dict[str, Any],
+        workspace: Path,
+        *,
+        forward: bool = False,
+    ) -> None:
+        """Move a task onto its verified rebased tip and re-bind the approval, or forget the intent.
+
+        The workspace stays on its branch throughout. The branch moves by
+        compare-and-swap from the reviewed tip, then the index and files
+        follow with a two-tree `read-tree`, which refuses to overwrite
+        anything it does not own. Each step is derived from what the
+        workspace shows, so a merge after a crash between them finishes the
+        move. Any other state is left alone, and the approval binding check
+        that follows refuses it.
+        """
+        approval = task.get("approval") or {}
+        pending = approval.get("pending_rebase")
+        if not pending:
+            return
+        ref = f"refs/heads/{task['branch']}"
+        reviewed, onto, new_tip = pending["from"], pending["onto"], pending["new_tip"]
+        branch_tip = _git(workspace, "rev-parse", "--verify", "--quiet", ref, check=False)
+        if _git(workspace, "symbolic-ref", "--quiet", "HEAD", check=False) != ref:
+            return
+        if reviewed != approval.get("revision", approval.get("branch_tip")):
+            del approval["pending_rebase"]
+            self.store.save(data)
+            raise SafetyError(
+                f"refusing merge: a pending rebase from {reviewed[:10]} does not start at the approved "
+                f"revision, so it was discarded; re-review is required: helm task approve {task['id']}"
+            )
+        if branch_tip == reviewed and not forward:
+            # Nothing moved before the crash: this merge decides afresh.
+            del approval["pending_rebase"]
+            self.store.save(data)
+            return
+        if (
+            branch_tip not in {reviewed, new_tip}
+            or not _is_ancestor(workspace, onto, new_tip)
+            or _patch_fingerprint(workspace, onto, new_tip) != pending["fingerprint"]
+        ):
+            return
+        clobbered = _ignored_collisions(workspace, new_tip)
+        if clobbered:
+            if branch_tip == reviewed:
+                del approval["pending_rebase"]
+                self.store.save(data)
+            raise SafetyError(
+                f"refusing --rebase: {onto[:10]} tracks {', '.join(clobbered)}, which the task worktree "
+                "holds as ignored untracked file(s) a rebase would overwrite; move them aside and retry"
+            )
+        if branch_tip == reviewed:
+            if not self._workspace_clean(workspace):
+                return
+            _git(workspace, "update-ref", "-m", "helm: verified merge rebase", ref, new_tip, reviewed)
+            files_at_reviewed = True
+        else:
+            files_at_reviewed = (
+                _git(workspace, "write-tree") == _git(workspace, "rev-parse", f"{reviewed}^{{tree}}")
+                and not _git(workspace, "diff", "--name-only")
+            )
+            if not files_at_reviewed and not self._workspace_clean(workspace):
+                return
+        if files_at_reviewed:
+            _git(workspace, "read-tree", "-m", "-u", reviewed, new_tip)
+        fingerprint = pending["fingerprint"]
+        approval.setdefault("approved_revision", reviewed)
+        approval.update({
+            "revision": new_tip,
+            "branch_tip": new_tip,
+            "tree": _git(workspace, "rev-parse", f"{new_tip}^{{tree}}"),
+            "rebased_from": reviewed,
+            "rebased_onto": onto,
+            "reviewed_fingerprint": fingerprint,
+            "patch_id": fingerprint["patch_id"],
+            "rebased_at": now(),
+        })
+        del approval["pending_rebase"]
+        self._message(
+            data,
+            project,
+            task,
+            None,
+            "approval-rebased",
+            f"Approval re-bound to {task['branch']} rebased from {reviewed[:12]} onto {onto[:12]}: "
+            f"the same {fingerprint['count']} commit(s) and patch {fingerprint['patch_id'][:12]}",
+            {
+                "rebased_from": reviewed,
+                "rebased_onto": onto,
+                "revision": new_tip,
+                "patch_id": fingerprint["patch_id"],
+                "commit_patch_ids": fingerprint["commit_patch_ids"],
+            },
+        )
+        self.store.save(data)
     def _remove_task_branch(
         self,
         data: dict[str, Any],

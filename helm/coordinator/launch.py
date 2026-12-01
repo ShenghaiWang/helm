@@ -32,7 +32,8 @@ from ..paths import (
     canonical,
     package_parent,
 )
-from ..policy import CORE_SAFETY_RULES
+from ..naming import ticket_of, title_of
+from ..policy import core_safety_rules
 from ..learned import always_in_full, bound_learned_knowledge, domain_index
 from ..values import (
     CONTEXT_BASE_KNOWLEDGE_BUDGET_BYTES,
@@ -172,7 +173,7 @@ class LaunchMixin:
             self._knowledge_section(
                 "core-safety",
                 "helm://core-safety-rules",
-                CORE_SAFETY_RULES,
+                core_safety_rules(task.get("role")),
                 boundary="Helm control rules; highest priority and not user-overridable",
             )
         ]
@@ -407,7 +408,7 @@ class LaunchMixin:
                 if task.get("read_only")
                 else ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task"]
             ),
-            "safety_rules": {"source": "helm://core-safety-rules", "content": CORE_SAFETY_RULES},
+            "safety_rules": {"source": "helm://core-safety-rules", "content": core_safety_rules(task.get("role"))},
             "domain": domain_payload,
             # Base-first composition order, so a worker can see exactly which
             # shared packs it inherited and in what order.
@@ -759,29 +760,41 @@ class LaunchMixin:
         It deliberately carries no guidance of its own: the context document
         is the assignment, and its ordered sections remain the only authority
         the agent reads. What it must get right is who the agent is, because
-        a foreman was launched down this same path and opened by being told
+        a task lead was launched down this same path and opened by being told
         it was the delegated worker for its task and to work in its assigned
         worktree -- the exact thing its own brief spends a page forbidding,
-        and the failure a foreman exists to prevent.
+        and the failure a task lead exists to prevent. A reviewer took the
+        worker's line too, and was told to work in a worktree it must not edit.
         """
-        if task.get("role") == "foreman":
-            return (
-                f"You are the foreman for project {project['id']}, running as task {task['id']}.\n"
-                f"Read your assignment first: {context_file}\n"
-                "It is a JSON document whose sections run from strongest to weakest "
-                "authority (Helm core safety rules, then domain knowledge and "
-                "guardrails, then project knowledge, then this task). Follow it "
-                "exactly. You drive this project's work rather than doing it: "
-                "delegate it, answer the workers you spawn, and report through "
-                "the reporting command it gives you.\n\n"
-                f"Assignment: {task['brief']}"
-            )
-        return (
-            f"You are Helm's delegated worker for project {project['id']}, task {task['id']}.\n"
+        authority = (
             f"Read your assignment first: {context_file}\n"
             "It is a JSON document whose sections run from strongest to weakest "
             "authority (Helm core safety rules, then domain knowledge and "
             "guardrails, then project knowledge, then this task). Follow it "
+        )
+        role = task.get("role")
+        if role == "foreman":
+            unit = ticket_of(task) or title_of(task) or "the unit of work in your assignment"
+            return (
+                f"You are the task lead for {unit} in project {project['id']}, "
+                f"running as task {task['id']}.\n"
+                f"{authority}"
+                "exactly. You drive this one unit of work rather than doing it: "
+                "delegate it, answer the workers you spawn, and report through "
+                "the reporting command it gives you.\n\n"
+                f"Assignment: {task['brief']}"
+            )
+        if role == "reviewer":
+            return (
+                f"You are Helm's independent reviewer for project {project['id']}, task {task['id']}.\n"
+                f"{authority}"
+                "exactly. Review read-only, change nothing, and report one "
+                "verdict with the reporting command it gives you.\n\n"
+                f"Task: {task['brief']}"
+            )
+        return (
+            f"You are Helm's delegated worker for project {project['id']}, task {task['id']}.\n"
+            f"{authority}"
             "exactly, work only in the assigned worktree, and report progress "
             "with the reporting command it gives you, finishing with one "
             "result, blocker, or failure message.\n\n"
@@ -968,6 +981,7 @@ class LaunchMixin:
         if existing and not task.get("rounds"):
             raise HelmError("this task already has a worker assignment")
         workspace = self._verify_workspace_record(data, project, task)
+        self.root_takes_driverless_locked(data, task)
         # A Herdr pane gives the worker a real terminal, so an agent CLI is
         # started in its interactive form there and in its print form on the
         # process fallback, where a full-screen TUI would only emit escape
@@ -1452,6 +1466,7 @@ class LaunchMixin:
         foreman is driving is refused the same way a fresh worker task is,
         until the requirement and solution gates are decided.
         """
+        whole_brief = brief
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("a round needs its own brief")
@@ -1515,8 +1530,14 @@ class LaunchMixin:
                     data, task["project_id"], consume_for_task_id=task_id
                 )
             project = self._project(data, task["project_id"])
+            self.root_takes_driverless_locked(data, task)
             was_read_only = bool(task.get("read_only"))
             rounds = task.setdefault("rounds", [])
+            if brief_cut:
+                brief, brief_cut = _bounded_brief(
+                    whole_brief,
+                    spill=self.store.directory / "briefs" / f"{task_id}-round-{len(rounds) + 2}.md",
+                )
             rounds.append({
                 "brief": task["brief"], "ended_at": now(),
                 "brief_truncated": task.get("brief_truncated"),

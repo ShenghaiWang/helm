@@ -387,7 +387,12 @@ class TaskLifecycleTests(HelmTestCase):
         with contextlib.redirect_stderr(stderr):
             reopened = self.coordinator.continue_task(task["id"], "z" * 30_000)
 
-        self.assertEqual(reopened["brief_truncated"], {"chars": 30_000, "limit": 20_000})
+        spilled = self.state.directory / "briefs" / f"{task['id']}-round-2.md"
+        self.assertEqual(
+            reopened["brief_truncated"], {"chars": 30_000, "limit": 20_000, "path": str(spilled)}
+        )
+        self.assertEqual(spilled.read_text(encoding="utf-8"), "z" * 30_000)
+        self.assertIn(str(spilled), reopened["brief"])
         self.assertIn(f"brief for task {task['id']} was 30000 characters", stderr.getvalue())
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

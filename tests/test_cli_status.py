@@ -1002,6 +1002,50 @@ class CliStatusTests(HelmTestCase):
         self.assertEqual(second.strip(), "", "a wider counter is not news")
         self.assertGreater(len(detail.format(994)), 80, "must exceed the display cut")
 
+    def test_an_item_that_flickers_out_for_a_pass_is_not_news_again(self) -> None:
+        """The memory was replaced each pass, so a stall verdict that blinked
+        off for one poll was announced again every time it came back."""
+        helm_root = self._helm_root("flicker-root")
+        destination = helm_root / "projects" / "flicker"
+        shutil.move(str(self.repo("flicker")), str(destination))
+        coordinator = Coordinator(StateStore(helm_root / "state", helm_root=helm_root))
+        project = coordinator.discover_project(helm_root, "flicker")
+        stalled = [{
+            "worker_id": "w-lead", "task_id": "t-1", "role": "foreman",
+            "project_id": project["id"], "agent_id": None, "execution": "herdr",
+            "verdict": "stalled", "detail": "no protocol message for 900s",
+            "output_idle_seconds": 900.0, "reported_idle_seconds": 900.0,
+            "nudged_at": None,
+        }]
+
+        def run(health, *, at: float) -> str:
+            buffer = io.StringIO()
+            with mock.patch.object(Coordinator, "worker_health", return_value=health), \
+                    mock.patch.object(cli.time, "time", return_value=at), \
+                    contextlib.redirect_stdout(buffer):
+                cli.main(["--root", str(helm_root), "pending", "--changes"])
+            return buffer.getvalue()
+
+        self.assertIn("w-lead", run(stalled, at=1_000_000.0))
+        self.assertEqual(run([], at=1_000_020.0).strip(), "")
+        self.assertEqual(run(stalled, at=1_000_040.0).strip(), "", "it came back, not new")
+        # Long gone and back: that is news again.
+        self.assertEqual(run([], at=1_000_060.0).strip(), "")
+        later = 1_000_060.0 + cli.PENDING_SEEN_TTL_SECONDS + 1
+        self.assertIn("w-lead", run(stalled, at=later))
+
+    def test_the_changes_memory_is_written_whole_and_private(self) -> None:
+        """Two watch loops writing it with a plain truncate-and-write could tear it."""
+        helm_root = self._helm_root("seen-root")
+        buffer = io.StringIO()
+        with mock.patch("helm.cli._write_private_text", wraps=cli._write_private_text) as write, \
+                contextlib.redirect_stdout(buffer):
+            cli.main(["--root", str(helm_root), "pending", "--changes"])
+        seen = helm_root / "state" / "pending-seen.json"
+        self.assertIn(seen.resolve(), [call.args[0].resolve() for call in write.call_args_list])
+        self.assertEqual(seen.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(seen.read_text()), {})
+
 
     def test_pending_survives_every_kind_of_item_it_can_list(self) -> None:
         """The one command that must never fail silently.

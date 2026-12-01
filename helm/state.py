@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import fcntl
 import json
 import os
@@ -85,16 +84,6 @@ class StateStore:
         #: "inspect without touching" is a property of the object rather than a
         #: promise each caller has to keep.
         self.read_only = read_only
-        #: One parsed document, keyed by the identity of the file it came from.
-        #: A mature root's state is tens of megabytes and one command reaches
-        #: `load` dozens of times, so the parse -- not the work -- was most of
-        #: what every read-only command cost. The key is the file's identity
-        #: and not a timestamp alone: inode, size and nanosecond mtime together,
-        #: so a rewrite of the same length still misses. Callers mutate what
-        #: they are handed, so a hit is still copied; that copy is what makes
-        #: reusing the parse safe, and it is a third of the price of redoing it.
-        self._cached_key: tuple[Any, ...] | None = None
-        self._cached_document: dict[str, Any] | None = None
         self._validate_open()
         #: The permission bits found on the way in. A read-only store leaves
         #: them exactly as found; an ordinary one repairs them immediately
@@ -173,12 +162,13 @@ class StateStore:
         self._validate_paths()
         if not self.state_file.exists():
             return
-        self._validate_document(self._read_document())
+        self._validate_document(self._read_document()[1])
 
-    def _read_document(self) -> Any:
-        """Parse the state file, or refuse in the one shape every reader here uses."""
+    def _read_document(self) -> tuple[str, Any]:
+        """Read and parse the state file, or refuse in the one shape every reader here uses."""
         try:
-            return json.loads(self.state_file.read_text(encoding="utf-8"))
+            text = self.state_file.read_text(encoding="utf-8")
+            return text, json.loads(text)
         # `UnicodeDecodeError` is raised by the decode, before json ever sees
         # the bytes, so a file that is merely not UTF-8 used to escape every
         # handler here as a traceback rather than the "cannot read" this
@@ -186,41 +176,25 @@ class StateStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HelmError(f"cannot read state {self.state_file}: {exc}") from exc
 
-    def _document_identity(self) -> tuple[Any, ...] | None:
-        """What makes one parse of the state file reusable for the next read.
+    def load(self) -> dict[str, Any]:
+        return self._load()[0]
 
-        Deliberately not mtime alone. Two writes inside one filesystem
-        timestamp tick are rare but not impossible, and the failure mode of
-        guessing wrong here is serving a stale document to a command that then
-        decides something on it. Inode catches a replaced file -- `save` writes
-        a temporary and renames, so every write lands a new inode -- and size
-        catches the same-tick rewrite that happens to change length.
+    def _load(self) -> tuple[dict[str, Any], str]:
+        """The checked document, and the exact text it was parsed from.
+
+        One parse, checks included: paths first, before anything reads
+        through a symlink, then the persisted root against the document just
+        parsed. There is no parse cache. One used to hand back a deep copy of
+        the last parse, and on a mature root (tens of megabytes) that copy
+        cost nearly twice what re-reading and re-parsing the file does.
         """
-        try:
-            info = self.state_file.stat()
-        except OSError:
-            return None
-        return (info.st_ino, info.st_size, info.st_mtime_ns)
-
-    def load(self, *, use_cache: bool = True) -> dict[str, Any]:
-        # One parse, not two. This used to call `_validate_open`, which read
-        # and parsed the whole file to check the persisted root, and then
-        # parsed it a second time here for the caller. On a mature root that
-        # document is tens of megabytes and a single command loads it dozens
-        # of times, so the duplicate was the largest cost in every read-only
-        # command Helm has. The checks are unchanged and still run in the same
-        # order: paths first, before anything reads through a symlink.
         self._validate_paths()
         if not self.state_file.exists():
-            return self.empty()
-        identity = self._document_identity() if use_cache else None
-        if (
-            identity is not None
-            and identity == self._cached_key
-            and self._cached_document is not None
-        ):
-            return copy.deepcopy(self._cached_document)
-        data = self._read_document()
+            # The text an untouched empty root would be written as, so a
+            # transaction that only looks never creates the file.
+            empty = self.empty()
+            return empty, self._encode(empty)
+        text, data = self._read_document()
         self._validate_document(data)
         if not isinstance(data, dict) or data.get("version") not in SUPPORTED_SCHEMA_VERSIONS:
             raise HelmError(f"unsupported or corrupt Helm state: {self.state_file}")
@@ -256,23 +230,15 @@ class StateStore:
         for task in data.get("tasks", {}).values():
             if isinstance(task, dict) and not isinstance(task.get("holds"), list):
                 task["holds"] = []
-        # Cache the finished document -- migrated, defaulted and shape-checked
-        # -- so a hit is indistinguishable from a fresh parse. The stored copy
-        # is separate from the one handed back, because the caller owns what it
-        # is given and several of them mutate it in place.
-        if identity is not None:
-            self._cached_key = identity
-            self._cached_document = copy.deepcopy(data)
-        return data
+        return data, text
 
     def configured_root(self) -> Path | None:
         """Return the persisted Helm root, if this store belongs to one."""
         # Paths only: every path below that reads anything reaches `load`,
         # which runs the document half itself. Asking for the full open check
         # here parsed the file a third time to reach the same verdict. The
-        # write paths -- `locked`, `save`, `initialize_root` -- deliberately
-        # keep the full check, because they must refuse before they touch the
-        # root at all, and taking the lock is already a write.
+        # write paths check the document too: `locked` the one it read under
+        # the lock, `save` the one it is about to write.
         self._validate_paths()
         if self._helm_root is not None:
             if self.state_file.exists():
@@ -345,17 +311,33 @@ class StateStore:
                 f"this Helm state store was opened read-only; {operation} is refused"
             )
 
+    @staticmethod
+    def _encode(data: dict[str, Any]) -> str:
+        """The on-disk form: one sorted line, so equal documents are equal text.
+
+        Not indented. `indent` sends json to its pure-Python encoder, which on
+        a mature root took twice as long as the whole C-encoded document, and
+        this runs under the global lock on every write. The default separators
+        keep `"key": value` greppable.
+        """
+        return json.dumps(data, sort_keys=True) + "\n"
+
     def save(self, data: dict[str, Any]) -> None:
+        self._write(data, self._encode(data))
+
+    def _write(self, data: dict[str, Any], encoded: str) -> None:
         self._refuse_if_read_only("saving state")
-        self._validate_open()
+        # The document being written is what must belong to this root. The
+        # one on disk was checked when it was read: under the lock, by `locked`.
+        self._validate_paths()
+        self._validate_document(data)
         _private_dir(self.directory)
         _private_file(self.state_file)
         self._sweep_orphan_temporaries()
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, indent=2, sort_keys=True)
-                stream.write("\n")
+                stream.write(encoded)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temporary, 0o600)
@@ -380,18 +362,16 @@ class StateStore:
         # chmods the lock file, which is a write to the root before the block
         # body has done anything at all.
         self._refuse_if_read_only("taking the state lock")
-        self._validate_open()
+        # Paths only before the lock: the document is read, and its persisted
+        # root checked, exactly once, under the lock, where it cannot change
+        # between the check and the write.
+        self._validate_paths()
         _private_dir(self.directory)
         _private_file(self.lock_file)
         with self.lock_file.open("a+", encoding="utf-8") as lock:
             os.chmod(self.lock_file, 0o600)
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            # Uncached on purpose. Everything above is about being the only
-            # writer; reusing a parse taken before the lock was held would
-            # hand that writer a document from before whoever it just waited
-            # for. The read path may trade staleness for speed, the write
-            # path may not.
-            data = self.load(use_cache=False)
+            data, on_disk = self._load()
             # Write only what changed. This block used to save unconditionally,
             # and most callers under it observe rather than mutate -- a poll
             # that finds a worker still running changes nothing at all. Saving
@@ -400,12 +380,16 @@ class StateStore:
             # exclusive lock, for every look. On a mature root that document is
             # tens of megabytes, and one `worker launch` polling in its wait
             # loop held the lock so continuously that status pushes from every
-            # other project queued behind it for forty-five minutes. Comparing
-            # costs a second serialisation and no disk at all.
-            before = json.dumps(data, indent=2, sort_keys=True)
+            # other project queued behind it for forty-five minutes.
+            #
+            # The comparison is against the text just read, so a look costs one
+            # serialisation, and a change writes that same serialisation. A file
+            # not yet in this form (an older indented one, or a document `_load`
+            # migrated or defaulted) differs, and is rewritten once.
             try:
                 yield data
-                if json.dumps(data, indent=2, sort_keys=True) != before:
-                    self.save(data)
+                encoded = self._encode(data)
+                if encoded != on_disk:
+                    self._write(data, encoded)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

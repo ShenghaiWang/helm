@@ -103,6 +103,7 @@ the native conversation:
 helm task inspect <task-id>
 helm task approve <task-id> --note "reviewed"     # or --grant <grant-id>
 helm task merge <task-id>                        # fast-forward only
+helm task merge <task-id> --rebase               # base moved: replay, verify the patch, then fast-forward
 helm task cleanup <task-id>
 ```
 
@@ -114,6 +115,52 @@ approved, untracked files included. Merge fast-forwards the task branch into
 the project's base branch, copies declared local artifacts into the base
 worktree, and can then release the worker session. Never use a raw Git merge
 for this: the merge path is what delivers build outputs.
+
+### When the base moved on: `--rebase`
+
+A fast-forward is impossible once the base branch gains a commit the task
+branch was not cut from, and a plain merge refuses and names the flag.
+`helm task merge <task-id> --rebase` replays the approved commits onto the
+current base and keeps the approval only if the patch is unchanged. It is
+opt-in; without it nothing is rebased.
+
+- The replay runs in a scratch worktree with hooks disabled, so neither the
+  task branch nor its worktree moves until the result is verified.
+- `helm task approve` records what the reviewer was shown: `review_base`,
+  the commit the review diffed against, and `reviewed_fingerprint`, the patch
+  from there to the approved revision. Only the task's pinned cut point
+  (`base_revision`) qualifies, and only while it is an ancestor of the
+  approved revision and the review did not advance past it; any other review
+  base is a merge-base of refs that can move between review and approval, so
+  none is recorded and `--rebase` refuses. Plain merge is unaffected.
+- It replays exactly `review_base..reviewed-tip`, and only if the current base
+  still contains `review_base`. A base rewritten anywhere below it, before or
+  after approval, refuses rather than replay a commit the review never saw.
+  An approval that predates these fields refuses too.
+- Verified means the replayed range matches the recorded fingerprint: each
+  commit's `git patch-id --stable`, the whole range's patch-id, and the exact
+  range diff with only blob ids and hunk line numbers removed. A base that
+  already holds part of the change drops or alters a commit and fails this.
+- A conflict, a changed patch, or merge commits in the branch refuse with the
+  branch and approval untouched, naming the next step:
+  `helm task continue <task-id> --state-changing --brief "rebase onto <base>"`.
+- A task whose approval needed suite evidence (shaped `critical`, `standard`
+  under `evidence.standard = require`, or any non-small task in a project that
+  declares checks) refuses before rebasing. The rebased tip is a new revision
+  with no evidence of its own, and a merge cannot produce it; rebase in a
+  round that records it, then re-approve.
+- On success the approval is re-bound to the new revision, branch tip and
+  tree, keeps `approved_revision` and `review_base` (what a person approved
+  and against what) and records `rebased_from`, `rebased_onto` and `patch_id`;
+  a later `--rebase` replays from `rebased_onto`. An `approval-rebased`
+  message lands on the task. The unchanged fast-forward and delivery path
+  then runs.
+
+The intent is saved before the branch moves, and the branch moves by
+compare-and-swap from the reviewed tip, so a crash leaves either the reviewed
+tip or the verified rebased tip. The next `helm task merge` finishes or
+forgets the move; any other state, such as a workspace edited after the crash,
+fails the approval binding check and needs re-review.
 
 Another round on a finished task reuses its worktree and branch:
 
