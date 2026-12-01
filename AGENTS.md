@@ -101,7 +101,11 @@ and [docs/worker-protocol.md](docs/worker-protocol.md).
 - **Two gates before a state-changing worker.** A task lead proposes a
   requirement, then a solution (`helm gate propose`); only the root decides
   each (`helm gate decide`). One confirmed pair authorizes one task. Every
-  `helm task continue` says `--read-only` or `--state-changing`.
+  `helm task continue` says `--read-only` or `--state-changing`. A `small`
+  task skips the pair with an auditable gate waiver, unless the project
+  declined review; it still needs the suite, one review per `helm review`
+  run, and a reviewer's APPROVED plus a passing shape check on its current
+  tip. Growth re-shapes it and the gates come due before approval or merge.
 - **One Helm-owned Herdr space per project**, reused while it exists; never
   adopt or manage a space Helm did not create, never touch a user resource,
   never switch focus. Herdr is usable only when `HERDR_ENV=1` and the `herdr`

@@ -513,7 +513,12 @@ once it is decided a technical solution, with `helm gate propose
 <your-task-id> --type requirement|solution --text "..."`. Only the commander
 decides them, and Helm refuses a state-changing `helm task create` until both
 are. Read-only investigation uses `--read-only` and skips the gates; never use
-`--read-only` for work that edits anything.
+`--read-only` for work that edits anything. A task shaped `small` also skips
+them, recorded on the task as a gate waiver, unless the project declined
+review. It still owes verification: the suite, one independent review per
+`helm review` run, and approval only once a reviewer APPROVED and the shape
+check passed on its current tip. If the change grows, Helm re-shapes the task
+and the skipped gates come due before approval or merge.
 
 WHAT YOU MUST NOT DO
 - You cannot approve, merge, publish, push, delete, or create a standing

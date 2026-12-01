@@ -366,6 +366,17 @@ is standard work in kind but stays under 200 lines and off every risky path
 passes it. The reviewer of a small task is told so, and asked to name the shape
 the change should be and return CHANGES-REQUESTED when it is not small.
 
+The size check is coarse in two more ways. It counts a binary file as 0
+changed lines, and it matches risky paths by name, so a risky change under an
+unremarkable path, or a large binary, reads as small. The reviewer's shape
+finding is the backstop for both. Splitting one standard change into several
+small tasks also passes each check alone; Helm accepts that as a residual
+risk, and the commander's own approve and merge decisions are the backstop.
+
+"Exactly one review" means one review round per `helm review` run. It is not
+one review for the life of the task: every new tip needs its own review before
+it can be approved.
+
 Only the root lowers a shape. Any caller may raise one, but a lead or worker
 that runs `helm task shape` to a smaller shape is refused, so an agent cannot
 re-shape standard work to `small` to waive its own checks; a waiver exists
