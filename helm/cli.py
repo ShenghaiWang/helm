@@ -2302,7 +2302,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "print only what is NEW since the last --changes call, and nothing "
             "else. For an unattended watch, where re-printing the current state "
-            "on every poll is noise that buries the one new line"
+            "on every poll is noise that buries the one new line. An item is "
+            "remembered for 30 minutes after it was last seen, so one that "
+            "clears and comes back within that window is not announced again, "
+            "and one that stays gone longer is announced afresh"
         ),
     )
 
@@ -5560,8 +5563,9 @@ def _cmd_pending(ctx: _Context, args: argparse.Namespace) -> int | None:
             if _key(identity) not in remembered
         ]
         remembered.update({_key(identity): clock for _at, _text, identity in ordered})
-        with contextlib.suppress(OSError):
-            seen_file.write_text(json.dumps(remembered, sort_keys=True))
+        # Atomic: two watch loops polling at once tore a plain write.
+        with contextlib.suppress(OSError, SafetyError):
+            _write_private_text(seen_file, json.dumps(remembered, sort_keys=True))
         for line in fresh:
             print(line.strip())
         return 0

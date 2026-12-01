@@ -1034,6 +1034,18 @@ class CliStatusTests(HelmTestCase):
         later = 1_000_060.0 + cli.PENDING_SEEN_TTL_SECONDS + 1
         self.assertIn("w-lead", run(stalled, at=later))
 
+    def test_the_changes_memory_is_written_whole_and_private(self) -> None:
+        """Two watch loops writing it with a plain truncate-and-write could tear it."""
+        helm_root = self._helm_root("seen-root")
+        buffer = io.StringIO()
+        with mock.patch("helm.cli._write_private_text", wraps=cli._write_private_text) as write, \
+                contextlib.redirect_stdout(buffer):
+            cli.main(["--root", str(helm_root), "pending", "--changes"])
+        seen = helm_root / "state" / "pending-seen.json"
+        self.assertIn(seen.resolve(), [call.args[0].resolve() for call in write.call_args_list])
+        self.assertEqual(seen.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(seen.read_text()), {})
+
 
     def test_pending_survives_every_kind_of_item_it_can_list(self) -> None:
         """The one command that must never fail silently.
