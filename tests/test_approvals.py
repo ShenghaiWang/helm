@@ -150,7 +150,11 @@ class ApprovalTests(HelmTestCase):
         self.assertEqual(composed["safety_rules"]["content"], core_safety_rules("worker"))
 
         # In scope: the work itself, stated so a worker does not ask.
-        self.assertIn("removing files inside your assigned worktree", rules)
+        self.assertIn(
+            "If your role has a task worktree, creating, editing, renaming, "
+            "moving, and removing files inside it",
+            rules,
+        )
         self.assertIn("is ordinary implementation work", rules)
         self.assertIn("a temporary file you made for this task", rules)
         # Out of scope: unchanged, and still explicitly a human's.

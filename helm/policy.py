@@ -48,9 +48,10 @@ CORE_SAFETY_RULES = CORE_SAFETY_HEADER + """- Work only in the assigned project 
   or user state, another project, or any path that is not inside the worktree
   you were given. Those still require a human, whatever the reason looks like.
 - Those protected actions are the whole list. Doing the assigned work is not an
-  approval question: creating, editing, renaming, moving, and removing files
-  inside your assigned worktree, running tests, builds, and read-only commands,
-  and committing to your own task branch are the work itself. Do them. Deleting
+  approval question. If your role has a task worktree, creating, editing,
+  renaming, moving, and removing files inside it, running tests, builds, and
+  read-only commands, and committing to your own task branch are the work
+  itself. Do them. Deleting
   a file your change replaces, or a temporary file you made for this task once
   what it decided has been recorded durably, is ordinary implementation work
   and is not the protected deletion above. Asking permission for them wastes a
