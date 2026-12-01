@@ -46,9 +46,12 @@ layout onto them. Each pane is one terminal, named with a Helm-minted
 `helm.tab` and `helm.workspace` labels on their terminals. Every Helm
 terminal also carries `helm.owner=helm`, and the client refuses to type
 into, inspect or close a terminal without it, so a terminal the commander
-started is never adopted. Terminals start detached (`hc run --bg
---no-parent`). They outlive the session that spawned them, type nothing
-into it, and never take focus.
+started is never adopted. Terminals start in the background (`hc
+run --bg`) with the terminal Helm is running in as their parent, because the
+Herdr app shows a terminal only where its parent is placed, and a
+parentless one runs but appears nowhere. `--outlive-parent` and `--no-notify`
+mean they outlive that session and type nothing into it. They never take
+focus.
 
 hc is used only on opt-in, never because it is installed: from inside an hc
 terminal (`HC_TERMINAL_ID` is set, the counterpart of `HERDR_ENV=1`), or

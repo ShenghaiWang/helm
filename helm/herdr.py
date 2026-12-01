@@ -409,8 +409,19 @@ class HcHerdrClient:
 
     def _start(self, *, workspace_id: str, tab_id: str, label: str, cwd: str | None) -> str:
         pane_id = self._mint("hp")
+        # The Herdr app shows a terminal only where it was placed, and an hc
+        # terminal takes its parent's placement. A parentless one runs but
+        # appears nowhere in the app, so parent it to the terminal Helm is
+        # running in. --outlive-parent keeps a worker alive when that session
+        # ends, and --no-notify stops hc typing news about it into the session.
+        caller = os.environ.get("HC_TERMINAL_ID", "").strip()
+        parentage = (
+            ["--parent", caller, "--outlive-parent", "--no-notify"]
+            if caller
+            else ["--no-parent"]
+        )
         command = [
-            "run", "--bg", "--no-parent", "--name", pane_id,
+            "run", "--bg", *parentage, "--name", pane_id,
             "--label", self.OWNER_LABEL,
             "--label", f"helm.workspace={workspace_id}",
             "--label", f"helm.tab={tab_id}",

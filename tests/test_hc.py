@@ -100,7 +100,7 @@ class HcClientTests(unittest.TestCase):
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
         env = mock.patch.dict(
             os.environ,
-            {"FAKE_HC_DB": str(self.db), "HELM_HC": "1", "HERDR_ENV": "0"},
+            {"FAKE_HC_DB": str(self.db), "HELM_HC": "1", "HERDR_ENV": "0", "HC_TERMINAL_ID": ""},
         )
         env.start()
         self.addCleanup(env.stop)
@@ -135,6 +135,17 @@ class HcClientTests(unittest.TestCase):
         self.assertEqual(self.terminal(worker)["argv"][-1], "-l")
         self.assertIn("--no-parent", run)
         self.assertIn("--bg", run)
+
+    def test_a_terminal_started_from_hc_is_placed_beside_its_caller(self) -> None:
+        # The app shows a terminal only where its parent is placed; a
+        # parentless one is invisible there.
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1"}):
+            self.client.workspace_create("p")
+        run = next(c for c in self.state()["calls"] if c[0] == "run")
+        self.assertEqual(run[run.index("--parent") + 1], "t1")
+        self.assertIn("--outlive-parent", run)
+        self.assertIn("--no-notify", run)
+        self.assertNotIn("--no-parent", run)
 
     def test_typed_text_is_submitted_by_the_enter_that_follows_it(self) -> None:
         space = self.client.workspace_create("p")["result"]
