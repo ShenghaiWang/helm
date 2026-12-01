@@ -2943,36 +2943,71 @@ class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
             data["workers"][reviewer["id"]]["log_file"] = str(log)
         return HerdrAdapter(self.coordinator, FakeHerdr()), reviewer, log
 
-    def _wait(self, adapter, reviewer, on_sleep):
+    def _wait(self, adapter, reviewer, on_sleep, *, silence: float = 0.02, output_mark: int | None = None):
         real_sleep = time.sleep
-        with mock.patch("helm.herdr.time.sleep", side_effect=lambda _s: (on_sleep(), real_sleep(0.005))):
+        with mock.patch.object(adapter, "QUOTA_SILENCE_SECONDS", silence), mock.patch(
+            "helm.herdr.time.sleep", side_effect=lambda _s: (on_sleep(), real_sleep(0.005))
+        ):
             return adapter._await_terminal(
                 reviewer["id"], after=adapter._message_count(), timeout=0.5, poll=0.0,
-                watch_session=True,
+                output_mark=output_mark, watch_session=True,
             )
+
+    def _append(self, log: Path, text: str) -> None:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(text)
 
     def test_a_quota_refusal_followed_by_silence_ends_the_wait(self) -> None:
         adapter, reviewer, log = self._reviewer("quota")
+        once = iter([True])
 
         def refused() -> None:
-            log.write_text(
-                "reading the diff\n\x1b[31mError: 429 Too Many Requests: quota exceeded\x1b[0m\n",
-                encoding="utf-8",
-            )
+            if next(once, False):
+                self._append(log, "\x1b[31mError: 429 Too Many Requests: quota exceeded\x1b[0m\n")
 
         outcome = self._wait(adapter, reviewer, refused)
         self.assertIsNotNone(outcome)
         self.assertEqual(adapter._verdict_for_outcome(outcome), "review-unavailable")
         self.assertIn("429 Too Many Requests", outcome["text"])
 
-    def test_a_reviewer_quoting_the_words_while_it_works_is_left_alone(self) -> None:
+    def test_a_reviewer_quoting_the_words_then_thinking_is_left_alone(self) -> None:
+        """One quiet poll after grepping the words was read as a refusal."""
         adapter, reviewer, log = self._reviewer("quoting")
+        once = iter([True])
 
-        def working() -> None:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write('+    r"RESOURCE_EXHAUSTED",\nstill reading\n')
+        def quoted_then_quiet() -> None:
+            if next(once, False):
+                self._append(log, '+    r"RESOURCE_EXHAUSTED",\n')
 
-        self.assertIsNone(self._wait(adapter, reviewer, working))
+        self.assertIsNone(
+            self._wait(adapter, reviewer, quoted_then_quiet, silence=HerdrAdapter.QUOTA_SILENCE_SECONDS)
+        )
+
+    def test_words_quoted_earlier_in_the_output_are_not_a_refusal(self) -> None:
+        adapter, reviewer, log = self._reviewer("quotedearlier")
+        once = iter([True])
+
+        def quoted_then_worked() -> None:
+            if next(once, False):
+                self._append(log, '+    r"429 Too Many Requests",\n' + "".join(
+                    f"reading line {n}\n" for n in range(HerdrAdapter.QUOTA_TAIL_LINES)
+                ))
+
+        self.assertIsNone(self._wait(adapter, reviewer, quoted_then_worked))
+
+    def test_a_refusal_before_the_wait_began_but_in_this_round_counts(self) -> None:
+        """Fresh was judged by excerpt text present when the wait started, so a
+        reviewer refused at once, before the wait, was never fresh."""
+        adapter, reviewer, log = self._reviewer("refusedatonce")
+        self._append(log, "Error: RESOURCE_EXHAUSTED\n")
+        outcome = self._wait(adapter, reviewer, lambda: None, output_mark=0)
+        self.assertIn("RESOURCE_EXHAUSTED", (outcome or {}).get("text", ""))
+
+    def test_an_earlier_rounds_refusal_is_not_this_rounds(self) -> None:
+        adapter, reviewer, log = self._reviewer("earlierround")
+        self._append(log, "Error: RESOURCE_EXHAUSTED\n")
+        mark = adapter._output_mark(reviewer["id"])
+        self.assertIsNone(self._wait(adapter, reviewer, lambda: None, output_mark=mark))
 
     def test_a_reviewer_whose_session_ended_is_not_waited_out(self) -> None:
         adapter, reviewer, _ = self._reviewer("ended")
@@ -2982,8 +3017,9 @@ class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
         self.assertEqual(adapter._verdict_for_outcome(outcome), "review-unavailable")
         self.assertIn("without reporting a verdict", outcome["text"])
 
-    def test_quota_refusals_are_failure_signatures(self) -> None:
-        _, reviewer, log = self._reviewer("signatures")
+    def test_quota_words_in_an_authors_output_are_not_a_health_failure(self) -> None:
+        """An author working on rate-limit code writes these words constantly."""
+        adapter, reviewer, log = self._reviewer("signatures")
         for line in (
             "You've reached your usage quota. Quota reached for this model.",
             'status: "RESOURCE_EXHAUSTED"',
@@ -2991,4 +3027,5 @@ class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
             "You exceeded your current quota, please check your plan",
         ):
             log.write_text(line + "\n", encoding="utf-8")
-            self.assertTrue(self.coordinator.worker_failures(reviewer["id"]), line)
+            self.assertEqual(self.coordinator.worker_failures(reviewer["id"]), [], line)
+            self.assertTrue(adapter._quota_refusal(reviewer["id"], 0), line)

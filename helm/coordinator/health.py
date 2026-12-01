@@ -47,15 +47,6 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
     #: horizon so a writer killed mid-append cannot wedge the day" -- as a
     #: worker that had died. An agent whose job is writing about failures
     #: will write the word constantly.
-    #: A provider refusing every further request: the agent is alive and will
-    #: sit at its prompt until somebody notices.
-    _QUOTA_SIGNATURES = (
-        r"quota (?:reached|exceeded)",
-        r"exceeded (?:your|the) (?:current )?quota",
-        r"RESOURCE_EXHAUSTED",
-        r"429 Too Many Requests",
-    )
-
     _FAILURE_SIGNATURES = (
         r"API Error",
         r"Connection closed mid-response",
@@ -70,7 +61,6 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
         r"^\s*[Kk]illed\b(?:\s+process\b|\s*:?\s*\d*\s*$)",
         r"session ended",
         r"credit balance is too low",
-        *_QUOTA_SIGNATURES,
     )
 
     #: Runtime notices that contain a signature's words without being a

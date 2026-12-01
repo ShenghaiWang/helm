@@ -1726,8 +1726,10 @@ class HerdrAdapter:
         # so a worker that reports instantly is not missed and a stale verdict
         # from an earlier round is never mistaken for this round's answer.
         deadline = time.monotonic() + timeout
-        quota_seen = set(self._quota_failures(worker_id)) if watch_session else set()
-        log_size = self._output_mark(worker_id) if watch_session else 0
+        # This round's output starts at its mark, taken before the reviewer
+        # was launched or answered, so a refusal it hit at once still counts.
+        round_start = output_mark if output_mark is not None else self._output_mark(worker_id)
+        log_size, still_since = self._output_mark(worker_id), time.monotonic()
         while time.monotonic() < deadline:
             message = self._terminal_message(worker_id, after)
             if message is not None:
@@ -1755,25 +1757,46 @@ class HerdrAdapter:
                         "text": f"Worker {worker_id} ended ({worker.get('status')}) "
                         "without reporting a verdict",
                     }
-                # Fresh, and followed by silence: a reviewer quoting these
-                # words from the code it reads keeps writing output.
-                previous_size, log_size = log_size, self._output_mark(worker_id)
-                fresh = [x for x in self._quota_failures(worker_id) if x not in quota_seen]
-                if fresh and log_size == previous_size:
-                    return {
-                        "kind": "failure",
-                        "text": f"Worker {worker_id} was refused by its provider: {fresh[0]}",
-                    }
+                # A refusal at the end of this round's output, followed by
+                # sustained silence. A reviewer that quoted these words from
+                # the code it reads and then waits on a long model call has
+                # either written more since, or not been quiet this long.
+                size = self._output_mark(worker_id)
+                if size != log_size:
+                    log_size, still_since = size, time.monotonic()
+                elif time.monotonic() - still_since >= self.QUOTA_SILENCE_SECONDS:
+                    refusal = self._quota_refusal(worker_id, round_start)
+                    if refusal:
+                        return {
+                            "kind": "failure",
+                            "text": f"Worker {worker_id} was refused by its provider: {refusal}",
+                        }
             time.sleep(poll)
         return None
 
-    def _quota_failures(self, worker_id: str) -> list[str]:
-        """The quota refusals visible in a worker's output."""
-        signatures = self.coordinator._QUOTA_SIGNATURES
-        return [
-            excerpt for excerpt in self.coordinator.worker_failures(worker_id)
-            if any(re.search(signature, excerpt, re.IGNORECASE) for signature in signatures)
-        ]
+    #: A provider refusing every further request: the agent is alive and
+    #: sits at its prompt until somebody notices. Kept out of the health
+    #: check's failure signatures, where an author working on rate-limit
+    #: code would read as failed.
+    _QUOTA_SIGNATURE = re.compile(
+        r"quota (?:reached|exceeded)|exceeded (?:your|the) (?:current )?quota"
+        r"|RESOURCE_EXHAUSTED|429 Too Many Requests",
+        re.IGNORECASE,
+    )
+    QUOTA_SILENCE_SECONDS = 120.0
+    QUOTA_TAIL_LINES = 8
+
+    def _quota_refusal(self, worker_id: str, since: int) -> str:
+        """A quota refusal in the last lines of a worker's output past `since`."""
+        with contextlib.suppress(HelmError, OSError):
+            for line in self.coordinator.worker_output(
+                worker_id, lines=self.QUOTA_TAIL_LINES, since=since
+            ):
+                line = self.coordinator._readable(line)
+                match = self._QUOTA_SIGNATURE.search(line)
+                if match is not None:
+                    return line[max(0, match.start() - 60):match.end() + 100].strip()
+        return ""
 
     # A verdict the reviewer typed itself, at the start of its own line. The
     # brief that asks for one names BOTH words in a single sentence and ends
