@@ -9,15 +9,26 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import re
+import shlex
 import time
 from typing import Any
 
 from ..errors import HelmError, SafetyError
 from ..naming import task_name, ticket_of, title_of
 from ..paths import canonical
-from ..values import FOREMAN_DOMAIN, FOREMAN_RULES, _TERMINAL_WORKER_TASK_STATES, now
+from ..values import (
+    FOREMAN_DOMAIN,
+    FOREMAN_RULES,
+    SAFE_TEXT_LIMIT,
+    _TERMINAL_WORKER_TASK_STATES,
+    _dt_now,
+    _parse_iso,
+    now,
+    spill_text,
+)
 
 #: Work past the point of needing a driver: delivered, or dropped on purpose.
 _DELIVERED_OR_DROPPED = {"merged", "pr-merged", "discarded"}
@@ -153,6 +164,20 @@ class ForemenMixin:
         fallback = self.foreman_for(project_id or "", data=data)
         return fallback, ("project" if fallback is not None else "none")
 
+    def root_takes_driverless_locked(self, data: dict[str, Any], task: dict[str, Any]) -> None:
+        """The root continuing or launching work nobody drives is the root driving it.
+
+        `driven_by` was stamped only at creation and on a root `worker stop`,
+        so a task whose lead ended any other way kept naming that dead lead,
+        and the root's own continue-and-launch appointed an idle lead beside
+        it -- as did every watchdog pass. Call inside the state lock.
+        """
+        if task.get("role") != "worker" or self.caller_role() != "root":
+            return
+        if self.driver_resolution(task["id"], data=data)[0] is None:
+            task["driven_by"] = "root"
+            task["adopted_by"] = None
+
     def hand_lead_work_to_root(self, lead_worker_id: str) -> list[str]:
         """Record that the root now drives what this lead was driving.
 
@@ -162,45 +187,48 @@ class ForemenMixin:
         as orphaned, and appoints another lead -- which the root stops, and
         round again. Returns the ids of the tasks handed over.
         """
-        handed: list[str] = []
         with self.store.locked() as data:
-            lead = data.get("workers", {}).get(lead_worker_id) or {}
-            lead_task_id = str(lead.get("task_id") or "")
-            lead_task = data.get("tasks", {}).get(lead_task_id) or {}
-            if lead_task.get("role") != "foreman":
-                return handed
-            gates = lead_task.get("gates") or {}
-            bound = {gates.get("bound_task_id")} | set((gates.get("spent") or {}).keys())
-            for task in data.get("tasks", {}).values():
-                if task.get("role") == "foreman" or task.get("project_id") != lead_task.get("project_id"):
-                    continue
-                # Delivered or discarded work needs no driver. Everything
-                # else does, an open PR and a held approval included: those
-                # are what the PR waker and the release act on next.
-                if task.get("status") in _DELIVERED_OR_DROPPED:
-                    continue
-                adopter = str(task.get("adopted_by") or "")
-                # The adopter is this lead when it is any session of this
-                # lead's TASK: a continued lead keeps its id on the record
-                # while its session id changes, and judging by session alone
-                # read a replacement session's adopted work as somebody else's.
-                adopter_task = str((data.get("workers", {}).get(adopter) or {}).get("task_id") or "")
-                same_lead = bool(adopter) and (adopter == lead_worker_id or adopter_task == lead_task_id)
-                # Adoption by another lead outranks this lead's history, as
-                # it does in `driver_resolution`; that work stays that lead's.
-                if adopter and not same_lead:
-                    continue
-                mine = (
-                    same_lead
-                    or task.get("created_by") == lead_worker_id
-                    or task.get("created_by_task") == lead_task_id
-                    or task.get("id") in bound
-                )
-                if not mine:
-                    continue
-                task["driven_by"] = "root"
-                task["adopted_by"] = None
-                handed.append(task["id"])
+            return self._hand_lead_work_to_root_locked(data, lead_worker_id)
+
+    def _hand_lead_work_to_root_locked(self, data: dict[str, Any], lead_worker_id: str) -> list[str]:
+        handed: list[str] = []
+        lead = data.get("workers", {}).get(lead_worker_id) or {}
+        lead_task_id = str(lead.get("task_id") or "")
+        lead_task = data.get("tasks", {}).get(lead_task_id) or {}
+        if lead_task.get("role") != "foreman":
+            return handed
+        gates = lead_task.get("gates") or {}
+        bound = {gates.get("bound_task_id")} | set((gates.get("spent") or {}).keys())
+        for task in data.get("tasks", {}).values():
+            if task.get("role") == "foreman" or task.get("project_id") != lead_task.get("project_id"):
+                continue
+            # Delivered or discarded work needs no driver. Everything
+            # else does, an open PR and a held approval included: those
+            # are what the PR waker and the release act on next.
+            if task.get("status") in _DELIVERED_OR_DROPPED:
+                continue
+            adopter = str(task.get("adopted_by") or "")
+            # The adopter is this lead when it is any session of this
+            # lead's TASK: a continued lead keeps its id on the record
+            # while its session id changes, and judging by session alone
+            # read a replacement session's adopted work as somebody else's.
+            adopter_task = str((data.get("workers", {}).get(adopter) or {}).get("task_id") or "")
+            same_lead = bool(adopter) and (adopter == lead_worker_id or adopter_task == lead_task_id)
+            # Adoption by another lead outranks this lead's history, as
+            # it does in `driver_resolution`; that work stays that lead's.
+            if adopter and not same_lead:
+                continue
+            mine = (
+                same_lead
+                or task.get("created_by") == lead_worker_id
+                or task.get("created_by_task") == lead_task_id
+                or task.get("id") in bound
+            )
+            if not mine:
+                continue
+            task["driven_by"] = "root"
+            task["adopted_by"] = None
+            handed.append(task["id"])
         return handed
 
     def hand_root_work_to_lead(
@@ -531,7 +559,16 @@ class ForemenMixin:
         data = self.store.load()
         project = self._project(data, project_id)
         status = self.project_status(project_id)
+        # `helm` is not on an agent's PATH, so every bare `helm ...` the rules
+        # name failed with "command not found" until the lead guessed the
+        # invocation. Said first, so no cut can take it.
+        invocation = (
+            "`helm` in everything below means this exact command; it is not on "
+            f"your PATH, so run it as:\n  {shlex.join(self._helm_command())} <arguments>"
+        )
         lines = [
+            invocation,
+            "",
             FOREMAN_RULES,
             "",
             f"PROJECT: {project.get('name')} ({project_id})",
@@ -556,8 +593,19 @@ class ForemenMixin:
                 "these to this project and is waiting; they are not a summary "
                 "of past work. Do not stand down while one is unanswered:"
             )
-            for entry in pending:
-                lines.append(f"- [{entry['at'][:10]}] {entry['text']}")
+            block = "\n".join(f"- [{entry['at'][:10]}] {entry['text']}" for entry in pending)
+            # The role document comes first, so a long request is what the
+            # brief limit cut. Kept whole in a file instead, and pointed at.
+            room = SAFE_TEXT_LIMIT - len(invocation) - len(FOREMAN_RULES) - self._FOREMAN_STATE_RESERVE
+            if len(block) > room:
+                digest = hashlib.sha256(block.encode("utf-8")).hexdigest()[:12]
+                spill = self.store.directory / "briefs" / f"requests-{project_id}-{digest}.md"
+                if spill_text(spill, block):
+                    block = block[: room - 300].rstrip() + (
+                        "\n[...the routed requests run past what this brief can hold. "
+                        f"READ ALL OF THEM at\n  {spill}\nbefore you act.]"
+                    )
+            lines.append(block)
         lines.extend([
             "",
             "CURRENT STATE OF PLAY (re-read it with `helm project status "
@@ -576,8 +624,12 @@ class ForemenMixin:
             lines.append("")
             lines.append("UNMERGED WORK (you may drive it; only the human merges):")
             for entry in status["unmerged"]:
-                lines.append(f"- [{entry['status']}] {entry['task_id']} {entry['brief']}")
+                name = task_name(data["tasks"].get(entry["task_id"]), fallback=entry["task_id"])
+                lines.append(f"- {entry['task_id']} [{entry['status']}] {name}")
         return "\n".join(lines)
+
+    #: Room left in a lead's brief for the state of play after its rules and requests.
+    _FOREMAN_STATE_RESERVE = 3000
 
     def create_foreman_task(
         self,
@@ -671,6 +723,76 @@ class ForemenMixin:
                 return dict(worker)
         return None
 
+    def lead_awaits_commander(self, data: dict[str, Any], lead_task: dict[str, Any]) -> str:
+        """What this lead is waiting on the commander for, or "" when nothing.
+
+        A proposed gate not yet decided, or a question or blocker of its own
+        nobody has answered: the lead is correctly idle on a human.
+        """
+        gates = lead_task.get("gates") or {}
+        for kind in ("requirement", "solution"):
+            gate = gates.get(kind)
+            if gate and gate.get("confirmed_at") is None and not gate.get("skipped"):
+                return f"its {kind} gate is waiting on your decision"
+        sessions = {
+            worker_id for worker_id, worker in data.get("workers", {}).items()
+            if worker.get("task_id") == lead_task.get("id")
+        }
+        asked_at = answered_at = -1
+        for index, message in enumerate(data.get("messages", [])):
+            if message.get("worker_id") not in sessions:
+                continue
+            if message.get("kind") in {"question", "blocker"}:
+                asked_at = index
+            # Only an answer written to answer it: a routed request, a PR
+            # event or an approval release is also an `answer` to the lead,
+            # and arriving later it marked an older escalation answered.
+            elif message.get("kind") == self.ANSWER_MESSAGE_KIND and self._answer_is_a_drivers(message):
+                answered_at = index
+        if asked_at > answered_at:
+            return "its escalation is unanswered"
+        return ""
+
+    def lead_holds_work(self, data: dict[str, Any], lead_task: dict[str, Any]) -> str:
+        """Why this lead must not stand down yet, or "" when it is truly idle.
+
+        What it awaits from the commander, a decided gate pair it has not
+        spent on a task yet, or a request routed to it it has not answered.
+        The last two are the lead's own to act on, so they hold it only for
+        LEAD_HOLD_MAX_AGE_SECONDS: past that the lead is stalled on them,
+        which health still shows, and keeping it alive forever helps nobody.
+        """
+        waiting = self.lead_awaits_commander(data, lead_task)
+        if waiting:
+            return waiting
+        gates = lead_task.get("gates") or {}
+        decided = all(gates.get(kind) for kind in ("requirement", "solution"))
+        if decided and gates.get("bound_task_id") is None:
+            touched = max(
+                str(gates[kind].get(stamp) or "")
+                for kind in ("requirement", "solution")
+                for stamp in ("proposed_at", "confirmed_at")
+            )
+            if self._recent(touched):
+                return "its confirmed gates are not spent on a task yet"
+        pending = self.pending_foreman_requests(str(lead_task.get("project_id") or ""), data=data)
+        if any(
+            entry.get("task_id") == lead_task.get("id") and self._recent(entry.get("at"))
+            for entry in pending
+        ):
+            return "a request routed to it is unanswered"
+        return ""
+
+    LEAD_HOLD_MAX_AGE_SECONDS = 24 * 60 * 60
+
+    @classmethod
+    def _recent(cls, stamp: Any) -> bool:
+        try:
+            age = (_dt_now() - _parse_iso(stamp)).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return age < cls.LEAD_HOLD_MAX_AGE_SECONDS
+
     def stand_down_idle_foreman(self, project_id: str) -> dict[str, Any] | None:
         """Let a project's task lead finish once there is nothing left to drive.
 
@@ -701,15 +823,26 @@ class ForemenMixin:
                 continue
             if task.get("status") in self._DRIVEN_TASK_STATES:
                 return None
-        candidate = None
+        leads = []
         for worker in data.get("workers", {}).values():
             if worker.get("project_id") != project_id or worker.get("status") != "running":
                 continue
             if worker.get("task_id") in foreman_tasks:
-                candidate = worker
+                leads.append(worker)
             else:
                 # Something it is driving is still alive; it is not idle.
                 return None
+        # Oldest first, and never one the commander still owes an answer: a
+        # lead stood down on top of an open gate or an unread request left
+        # the decision with nobody to act on it.
+        leads.sort(key=lambda worker: (str(worker.get("started_at") or ""), worker["id"]))
+        candidate = next(
+            (
+                worker for worker in leads
+                if not self.lead_holds_work(data, data["tasks"][worker["task_id"]])
+            ),
+            None,
+        )
         if candidate is None:
             return None
         self._terminate_process(candidate.get("pid"))
@@ -736,4 +869,9 @@ class ForemenMixin:
                 self.raise_delivery_decision_for_project(
                     project_id, data=locked, source="Task lead stood down"
                 )
+            # The work it drove is the root's now, as on a root `worker
+            # stop`; left naming the ended lead, it read as orphaned and got
+            # a new lead. In this lock, so no reader sees the lead ended and
+            # its work still naming it.
+            self._hand_lead_work_to_root_locked(locked, worker["id"])
             return dict(worker)

@@ -2441,6 +2441,13 @@ class Coordinator(
             with contextlib.suppress(OSError):
                 shutil.rmtree(worker_dir)
             worker["directory_removed"] = True
+        # The whole brief, spilled Helm-private when it ran past the limit;
+        # only a live session may still need to read it.
+        if not any(self._session_still_live(w) for w in self._task_workers(data, task["id"])):
+            briefs = self.store.directory / "briefs"
+            for spill in [briefs / f"{task['id']}.md", *briefs.glob(f"{task['id']}-round-*.md")]:
+                with contextlib.suppress(OSError):
+                    spill.unlink()
 
 
     # ---------- inspection ----------

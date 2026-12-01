@@ -22,7 +22,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 from .naming import task_name, ticket_of
 from .paths import turns_runner_lock_held
-from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy
+from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy, spill_text
 from .core import (
     Coordinator,
     HelmError,
@@ -1720,11 +1720,16 @@ class HerdrAdapter:
         poll: float = 5.0,
         output_mark: int | None = None,
         brief: str = "",
+        watch_session: bool = False,
     ) -> dict[str, Any] | None:
         # The offset is captured by the caller BEFORE it launches or answers,
         # so a worker that reports instantly is not missed and a stale verdict
         # from an earlier round is never mistaken for this round's answer.
         deadline = time.monotonic() + timeout
+        # This round's output starts at its mark, taken before the reviewer
+        # was launched or answered, so a refusal it hit at once still counts.
+        round_start = output_mark if output_mark is not None else self._output_mark(worker_id)
+        log_size, still_since = self._output_mark(worker_id), time.monotonic()
         while time.monotonic() < deadline:
             message = self._terminal_message(worker_id, after)
             if message is not None:
@@ -1739,8 +1744,59 @@ class HerdrAdapter:
                 if recovered is not None:
                     recovered["recovered"] = True
                     return recovered
+            if watch_session:
+                # A reviewer whose session ended, or whose provider refused it
+                # further requests, never reports; waiting out the timeout
+                # stalled the loop for thirty minutes saying nothing. Returned
+                # as a failure, which the loop reads as review-unavailable and
+                # retries on another runtime.
+                worker = self.coordinator.store.load().get("workers", {}).get(worker_id) or {}
+                if worker.get("status") not in (None, "running"):
+                    return self._terminal_message(worker_id, after) or {
+                        "kind": "failure",
+                        "text": f"Worker {worker_id} ended ({worker.get('status')}) "
+                        "without reporting a verdict",
+                    }
+                # A refusal at the end of this round's output, followed by
+                # sustained silence. A reviewer that quoted these words from
+                # the code it reads and then waits on a long model call has
+                # either written more since, or not been quiet this long.
+                size = self._output_mark(worker_id)
+                if size != log_size:
+                    log_size, still_since = size, time.monotonic()
+                elif time.monotonic() - still_since >= self.QUOTA_SILENCE_SECONDS:
+                    refusal = self._quota_refusal(worker_id, round_start)
+                    if refusal:
+                        return {
+                            "kind": "failure",
+                            "text": f"Worker {worker_id} was refused by its provider: {refusal}",
+                        }
             time.sleep(poll)
         return None
+
+    #: A provider refusing every further request: the agent is alive and
+    #: sits at its prompt until somebody notices. Kept out of the health
+    #: check's failure signatures, where an author working on rate-limit
+    #: code would read as failed.
+    _QUOTA_SIGNATURE = re.compile(
+        r"quota (?:reached|exceeded)|exceeded (?:your|the) (?:current )?quota"
+        r"|RESOURCE_EXHAUSTED|429 Too Many Requests",
+        re.IGNORECASE,
+    )
+    QUOTA_SILENCE_SECONDS = 120.0
+    QUOTA_TAIL_LINES = 8
+
+    def _quota_refusal(self, worker_id: str, since: int) -> str:
+        """A quota refusal in the last lines of a worker's output past `since`."""
+        with contextlib.suppress(HelmError, OSError):
+            for line in self.coordinator.worker_output(
+                worker_id, lines=self.QUOTA_TAIL_LINES, since=since
+            ):
+                line = self.coordinator._readable(line)
+                match = self._QUOTA_SIGNATURE.search(line)
+                if match is not None:
+                    return line[max(0, match.start() - 60):match.end() + 100].strip()
+        return ""
 
     # A verdict the reviewer typed itself, at the start of its own line. The
     # brief that asks for one names BOTH words in a single sentence and ends
@@ -1934,9 +1990,19 @@ class HerdrAdapter:
             rounds = int(policy["review_rounds"])
         if reviewer_effort is None:
             reviewer_effort = policy.get("reviewer_effort")
-        author = next(
-            (w for w in data["workers"].values() if w["task_id"] == task_id), None
-        )
+        # The current session, not the first one ever recorded: a task
+        # continued for another round has a newer author, and findings sent
+        # to the first went to a session that had already ended.
+        authors = [w for w in data["workers"].values() if w["task_id"] == task_id]
+        author = max(
+            enumerate(authors),
+            key=lambda pair: (
+                pair[1].get("status") == "running",
+                str(pair[1].get("started_at") or pair[1].get("created_at") or ""),
+                pair[0],
+            ),
+            default=(0, None),
+        )[1]
         if author is None:
             raise HelmError(f"task {task_id} has no worker to review")
         # Resolved once, before any reviewer starts, so every round of this
@@ -2118,9 +2184,18 @@ class HerdrAdapter:
                     # list for.
                     ticket=task.get("ticket"),
                 )
-                reviewer_worker = self.launch_task(
-                    review_task["id"], choice["command"], wait=False
-                )
+                try:
+                    reviewer_worker = self.launch_task(
+                        review_task["id"], choice["command"], wait=False
+                    )
+                except Exception:
+                    # Left `created`, it would count as a reviewer mid-start
+                    # and refuse every later review of this task.
+                    with self.coordinator.store.locked() as failed_state:
+                        failed = failed_state["tasks"].get(review_task["id"])
+                        if failed is not None and failed.get("status") in {"created", "allocated"}:
+                            failed["status"] = "failed"
+                    raise
             else:
                 # Prepared above: the commit is pinned, the diff file the
                 # reviewer was told to read holds exactly it, and the round is
@@ -2142,6 +2217,7 @@ class HerdrAdapter:
                 # The reviewer's own brief, so an echo of it in the pane is
                 # never recovered as the answer to it.
                 brief=review_task["brief"],
+                watch_session=True,
             )
             source = "protocol"
             if outcome is not None and outcome.get("recovered"):
@@ -2933,13 +3009,19 @@ class HerdrAdapter:
         the moment Helm knows that old session is no longer the driver, so
         settle it first and keep its log/workspace as evidence.
         """
-        data = self.coordinator.store.load()
         stale: list[dict[str, Any]] = []
-        reviewing = {
-            candidate["id"]
-            for candidate in data.get("tasks", {}).values()
-            if candidate.get("role") == "reviewer" and candidate.get("reviews") == task_id
-        }
+        with self.coordinator.store.locked() as data:
+            reviewing = {
+                candidate["id"]
+                for candidate in data.get("tasks", {}).values()
+                if candidate.get("role") == "reviewer" and candidate.get("reviews") == task_id
+            }
+            # A loop killed between creating its reviewer and launching it
+            # left a task no session will ever settle.
+            for review_id in reviewing:
+                abandoned = data["tasks"][review_id]
+                if self.coordinator.reviewer_start_abandoned(data, abandoned):
+                    abandoned["status"] = "failed"
         if not reviewing:
             return stale
         layouts = self._herdr_state(data).get("workers", {})
@@ -3213,7 +3295,10 @@ class HerdrAdapter:
         contract = self.coordinator.confirmed_contract_for(task_id, data=data)
         amendments = self.coordinator.contract_amendments_for(task_id, data)
         if not contract.get("requirement") and not amendments:
-            return ""
+            return self._fit_contract_section(
+                task_id, self._ASKED_HEADER, self._asked_body(data, task_id),
+                name="what the author was asked", file="asked.md", room=room,
+            )
         body = ""
         if contract.get("requirement"):
             body += f"Requirement: {contract['requirement'].strip()}\n"
@@ -3230,26 +3315,54 @@ class HerdrAdapter:
                     f"Commander amendment {number} ({amendment.get('at') or 'undated'}): "
                     f"{str(amendment['text']).strip()}\n"
                 )
-        whole = self._CONTRACT_HEADER + body + "\n"
+        return self._fit_contract_section(
+            task_id, self._CONTRACT_HEADER, body,
+            name="the contract", file="contract.md", room=room,
+        )
+
+    _ASKED_HEADER = (
+        "WHAT THE AUTHOR WAS ASKED. No contract was confirmed for this task, so "
+        "these are the briefs its author worked from, oldest round first. Judge "
+        "the change against them: work that is correct but does not do what "
+        "was asked, or does more than it, is a finding.\n"
+    )
+
+    @staticmethod
+    def _asked_body(data: dict[str, Any], task_id: str) -> str:
+        task = data.get("tasks", {}).get(task_id) or {}
+        briefs = [str(entry.get("brief") or "") for entry in task.get("rounds") or []]
+        briefs.append(str(task.get("brief") or ""))
+        return "".join(
+            f"Round {number} brief:\n{brief.strip()}\n\n"
+            for number, brief in enumerate(briefs, 1)
+            if brief.strip()
+        )
+
+    def _fit_contract_section(
+        self, task_id: str, header: str, body: str, *, name: str, file: str, room: int | None
+    ) -> str:
+        """`header` and `body` whole when they fit in `room`, else an excerpt
+        and the path of a Helm-private file holding all of the body."""
+        if not body:
+            return ""
+        whole = header + body + "\n"
         if room is None or len(whole) <= room:
             return whole
-        target = self.coordinator.store.directory / "reviews" / task_id / "contract.md"
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(body, encoding="utf-8")
+        target = self.coordinator.store.directory / "reviews" / task_id / file
+        if spill_text(target, body):
             pointer = (
-                f"\n[...the contract is longer than this brief can hold; Helm wrote "
+                f"\n[...{name} is longer than this brief can hold; Helm wrote "
                 f"ALL of it to\n  {target}\nREAD THAT FILE before judging the change "
                 "-- the excerpt above is only its beginning.]\n\n"
             )
-        except OSError:
+        else:
             pointer = (
-                "\n[...the contract is longer than this brief can hold and Helm "
+                f"\n[...{name} is longer than this brief can hold and Helm "
                 "could not write it to a file; ask for the rest before judging "
                 "the change.]\n\n"
             )
-        keep = max(0, room - len(self._CONTRACT_HEADER) - len(pointer))
-        return self._CONTRACT_HEADER + body[:keep] + pointer
+        keep = max(0, room - len(header) - len(pointer))
+        return header + body[:keep] + pointer
 
     #: Shown where a section of a reviewer's brief was cut to fit.
     _REVIEW_SECTION_CUT = (

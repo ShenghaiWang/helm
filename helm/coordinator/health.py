@@ -563,18 +563,28 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
                 # its job. Reporting it as a fault trains the reader to ignore
                 # the attention list, which is the same failure as filling that
                 # list with healthy workers.
+                # Its own workers only: any running worker in the project
+                # used to count, so a lead stalled beside another lead's work
+                # read as driving, and flipped to stalled when that work ended.
                 driving = [
                     other
                     for other in data["workers"].values()
                     if other["id"] != worker["id"]
                     and other["project_id"] == worker["project_id"]
                     and other.get("status") == "running"
+                    and (self.driver_resolution(other["task_id"], data=data)[0] or {}).get("task_id")
+                    == worker["task_id"]
                 ]
+                waiting_on = self.lead_awaits_commander(
+                    data, data.get("tasks", {}).get(worker["task_id"]) or {}
+                )
                 if driving:
                     verdict, detail = (
                         "driving",
                         f"waiting on {len(driving)} running worker(s) it is driving",
                     )
+                elif waiting_on:
+                    verdict, detail = "awaiting-commander", f"waiting on you: {waiting_on}"
             report.append({
                 "worker_id": worker["id"],
                 "task_id": worker["task_id"],

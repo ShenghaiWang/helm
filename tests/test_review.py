@@ -1365,13 +1365,33 @@ class ReviewTests(HelmTestCase):
         project = self.coordinator.register_project("Long", str(root), project_id="longbrief")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            task = self.coordinator.create_task(project["id"], "y" * 25_000)
-        self.assertEqual(task["brief_truncated"], {"chars": 25_000, "limit": 20_000})
+            task = self.coordinator.create_task(project["id"], "y" * 24_000 + " THE END")
+        spilled = self.state.directory / "briefs" / f"{task['id']}.md"
+        self.assertEqual(
+            task["brief_truncated"], {"chars": 24_008, "limit": 20_000, "path": str(spilled)}
+        )
         self.assertIn("WARNING", stderr.getvalue())
-        self.assertIn("25000 characters", stderr.getvalue())
+        self.assertIn("24008 characters", stderr.getvalue())
+        # Lossless: the whole brief is kept, private, and the agent is told to read it.
+        self.assertTrue(spilled.read_text(encoding="utf-8").endswith("THE END"))
+        self.assertEqual(spilled.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"READ THE FULL BRIEF at\n  {spilled}", task["brief"])
+        self.assertNotIn("re-report", task["brief"])
+        self.assertLessEqual(len(task["brief"]), 20_000)
 
         short = self.coordinator.create_task(project["id"], "a normal brief")
         self.assertIsNone(short["brief_truncated"])
+
+        # Private directory, and shed with the task: cleanup left every spill behind.
+        self.assertEqual(spilled.parent.stat().st_mode & 0o777, 0o700)
+        round_spill = spilled.parent / f"{task['id']}-round-2.md"
+        round_spill.write_text("a later round", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            other = self.coordinator.create_task(project["id"], "z" * 24_000)
+        self.coordinator.cleanup_task(task["id"])
+        self.assertFalse(spilled.exists())
+        self.assertFalse(round_spill.exists())
+        self.assertTrue(Path(other["brief_truncated"]["path"]).exists())
 
     def test_a_review_refuses_an_empty_branch_instead_of_approving_it(self) -> None:
         """An empty target is the one input that makes a review actively harmful.
@@ -2843,3 +2863,180 @@ class AProjectThatDeclinedReviewRefusesTheReviewerTaskTests(HelmTestCase):
     def test_a_non_boolean_setting_is_refused_at_discovery(self) -> None:
         with self.assertRaisesRegex(HelmError, r"review must be true or false"):
             self._project("badreview", {"review": "never"})
+
+
+class OneReviewerAndWhatItJudgesTests(HelmTestCase):
+    _artifact_task = ReviewTests._artifact_task
+    _captured_reviewer_brief = ReviewTests._captured_reviewer_brief
+
+    def test_a_second_reviewer_for_one_task_is_refused_while_the_first_starts(self) -> None:
+        """Two review loops started together both passed a check made before the lock."""
+        _, worker = self._artifact_task("tworeviewers")
+        task_id = worker["task_id"]
+        project_id = worker["project_id"]
+
+        def reviewer():
+            return self.coordinator.create_task(
+                project_id, "review it", role="reviewer", reviews=task_id, read_only=True
+            )
+
+        first = reviewer()
+        with self.assertRaisesRegex(HelmError, "already has a reviewer"):
+            reviewer()
+        session = self.coordinator.prepare_external_worker(
+            first["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        with self.assertRaisesRegex(HelmError, "already has a reviewer"):
+            reviewer()
+        self.coordinator.record_worker_message(session["id"], "result", "APPROVED")
+        self.assertEqual(reviewer()["reviews"], task_id)
+
+    def test_a_reviewer_abandoned_before_launch_does_not_refuse_every_later_review(self) -> None:
+        """A loop killed between create_task and launch left its reviewer `created` forever."""
+        _, worker = self._artifact_task("abandonedreviewer")
+        task_id = worker["task_id"]
+        abandoned = self.coordinator.create_task(
+            worker["project_id"], "review it", role="reviewer", reviews=task_id, read_only=True
+        )
+        with self.coordinator.store.locked() as data:
+            data["tasks"][abandoned["id"]]["created_at"] = "2020-01-01T00:00:00Z"
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        adapter._clear_stale_reviewers_for(task_id)
+        self.assertEqual(self.coordinator.store.load()["tasks"][abandoned["id"]]["status"], "failed")
+        with self.coordinator.store.locked() as data:
+            data["tasks"][abandoned["id"]]["status"] = "created"
+        replacement = self.coordinator.create_task(
+            worker["project_id"], "review it", role="reviewer", reviews=task_id, read_only=True
+        )
+        self.assertEqual(replacement["reviews"], task_id)
+
+    def test_a_reviewer_without_a_contract_is_shown_what_the_author_was_asked(self) -> None:
+        task, worker = self._artifact_task("askedbrief")
+        self.coordinator.record_worker_message(worker["id"], "result", "done")
+        self.coordinator.continue_task(task["id"], "second round: also handle the empty case")
+        brief = self._captured_reviewer_brief(task)
+        self.assertTrue(brief.startswith("WHAT THE AUTHOR WAS ASKED"), brief[:200])
+        self.assertIn("Round 1 brief:\nthe change under review", brief)
+        self.assertIn("Round 2 brief:\nsecond round: also handle the empty case", brief)
+
+    def test_the_review_loop_takes_the_tasks_current_author(self) -> None:
+        """The first worker ever recorded had ended; findings went nowhere."""
+        task, first = self._artifact_task("currentauthor")
+        self.coordinator.record_worker_message(first["id"], "result", "done")
+        self.coordinator.continue_task(task["id"], "another round")
+        second = self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        with self.coordinator.store.locked() as data:
+            data["workers"][first["id"]]["agent_id"] = "first-author"
+            data["workers"][second["id"]]["agent_id"] = "current-author"
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        with mock.patch.object(
+            self.coordinator, "pick_reviewer_agent", side_effect=HelmError("stop")
+        ) as pick, self.assertRaises(HelmError):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.01)
+        self.assertEqual(pick.call_args.args[0], "current-author")
+
+
+class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
+    """A quota-exhausted reviewer sat at its prompt for the whole thirty-minute wait."""
+
+    def _reviewer(self, name: str):
+        root = self.repo(name)
+        project = self.coordinator.register_project(name.title(), str(root), project_id=name)
+        task = self.coordinator.create_task(project["id"], "the change")
+        self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        review = self.coordinator.create_task(
+            project["id"], "review it", role="reviewer", reviews=task["id"], read_only=True
+        )
+        reviewer = self.coordinator.prepare_external_worker(review["id"], [sys.executable, "-c", ""])
+        log = Path(self.temp.name) / f"{name}.log"
+        log.write_text("reading the diff\n", encoding="utf-8")
+        with self.coordinator.store.locked() as data:
+            data["workers"][reviewer["id"]]["log_file"] = str(log)
+        return HerdrAdapter(self.coordinator, FakeHerdr()), reviewer, log
+
+    def _wait(self, adapter, reviewer, on_sleep, *, silence: float = 0.02, output_mark: int | None = None):
+        real_sleep = time.sleep
+        with mock.patch.object(adapter, "QUOTA_SILENCE_SECONDS", silence), mock.patch(
+            "helm.herdr.time.sleep", side_effect=lambda _s: (on_sleep(), real_sleep(0.005))
+        ):
+            return adapter._await_terminal(
+                reviewer["id"], after=adapter._message_count(), timeout=0.5, poll=0.0,
+                output_mark=output_mark, watch_session=True,
+            )
+
+    def _append(self, log: Path, text: str) -> None:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(text)
+
+    def test_a_quota_refusal_followed_by_silence_ends_the_wait(self) -> None:
+        adapter, reviewer, log = self._reviewer("quota")
+        once = iter([True])
+
+        def refused() -> None:
+            if next(once, False):
+                self._append(log, "\x1b[31mError: 429 Too Many Requests: quota exceeded\x1b[0m\n")
+
+        outcome = self._wait(adapter, reviewer, refused)
+        self.assertIsNotNone(outcome)
+        self.assertEqual(adapter._verdict_for_outcome(outcome), "review-unavailable")
+        self.assertIn("429 Too Many Requests", outcome["text"])
+
+    def test_a_reviewer_quoting_the_words_then_thinking_is_left_alone(self) -> None:
+        """One quiet poll after grepping the words was read as a refusal."""
+        adapter, reviewer, log = self._reviewer("quoting")
+        once = iter([True])
+
+        def quoted_then_quiet() -> None:
+            if next(once, False):
+                self._append(log, '+    r"RESOURCE_EXHAUSTED",\n')
+
+        self.assertIsNone(
+            self._wait(adapter, reviewer, quoted_then_quiet, silence=HerdrAdapter.QUOTA_SILENCE_SECONDS)
+        )
+
+    def test_words_quoted_earlier_in_the_output_are_not_a_refusal(self) -> None:
+        adapter, reviewer, log = self._reviewer("quotedearlier")
+        once = iter([True])
+
+        def quoted_then_worked() -> None:
+            if next(once, False):
+                self._append(log, '+    r"429 Too Many Requests",\n' + "".join(
+                    f"reading line {n}\n" for n in range(HerdrAdapter.QUOTA_TAIL_LINES)
+                ))
+
+        self.assertIsNone(self._wait(adapter, reviewer, quoted_then_worked))
+
+    def test_a_refusal_before_the_wait_began_but_in_this_round_counts(self) -> None:
+        """Fresh was judged by excerpt text present when the wait started, so a
+        reviewer refused at once, before the wait, was never fresh."""
+        adapter, reviewer, log = self._reviewer("refusedatonce")
+        self._append(log, "Error: RESOURCE_EXHAUSTED\n")
+        outcome = self._wait(adapter, reviewer, lambda: None, output_mark=0)
+        self.assertIn("RESOURCE_EXHAUSTED", (outcome or {}).get("text", ""))
+
+    def test_an_earlier_rounds_refusal_is_not_this_rounds(self) -> None:
+        adapter, reviewer, log = self._reviewer("earlierround")
+        self._append(log, "Error: RESOURCE_EXHAUSTED\n")
+        mark = adapter._output_mark(reviewer["id"])
+        self.assertIsNone(self._wait(adapter, reviewer, lambda: None, output_mark=mark))
+
+    def test_a_reviewer_whose_session_ended_is_not_waited_out(self) -> None:
+        adapter, reviewer, _ = self._reviewer("ended")
+        with self.coordinator.store.locked() as data:
+            data["workers"][reviewer["id"]]["status"] = "failed"
+        outcome = self._wait(adapter, reviewer, lambda: None)
+        self.assertEqual(adapter._verdict_for_outcome(outcome), "review-unavailable")
+        self.assertIn("without reporting a verdict", outcome["text"])
+
+    def test_quota_words_in_an_authors_output_are_not_a_health_failure(self) -> None:
+        """An author working on rate-limit code writes these words constantly."""
+        adapter, reviewer, log = self._reviewer("signatures")
+        for line in (
+            "You've reached your usage quota. Quota reached for this model.",
+            'status: "RESOURCE_EXHAUSTED"',
+            "HTTP 429 Too Many Requests",
+            "You exceeded your current quota, please check your plan",
+        ):
+            log.write_text(line + "\n", encoding="utf-8")
+            self.assertEqual(self.coordinator.worker_failures(reviewer["id"]), [], line)
+            self.assertTrue(adapter._quota_refusal(reviewer["id"], 0), line)

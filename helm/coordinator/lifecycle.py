@@ -46,6 +46,8 @@ from ..values import (
     _ROLE_DIRECTORY,
     _color_for,
     _bounded_brief,
+    _dt_now,
+    _parse_iso,
     _safe_text,
     _warn_brief_truncated,
     _validate_agent_id,
@@ -511,6 +513,53 @@ class LifecycleMixin:
                 waiting.append(blocker_id)
         return waiting
 
+    #: A reviewer task this old with no session was abandoned between
+    #: `create_task` and its launch -- a review loop killed mid-start -- and
+    #: is not another loop's reviewer starting up.
+    REVIEWER_START_GRACE_SECONDS = 120.0
+
+    @classmethod
+    def reviewer_start_abandoned(cls, data: dict[str, Any], task: dict[str, Any]) -> bool:
+        if task.get("status") not in {"created", "allocated"}:
+            return False
+        if any(worker.get("task_id") == task["id"] for worker in data.get("workers", {}).values()):
+            return False
+        try:
+            age = (_dt_now() - _parse_iso(task.get("created_at"))).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return age > cls.REVIEWER_START_GRACE_SECONDS
+
+    @classmethod
+    def _refuse_second_reviewer_locked(cls, data: dict[str, Any], reviews: str) -> None:
+        """One reviewer per reviewed task, checked where the task is minted.
+
+        The review loop's own check ran seconds before this lock, and counted
+        only a running session, so two loops started together both passed it
+        and put two reviewers on one commit. A reviewer created or allocated
+        but not yet launched is the other loop's, mid-start -- unless it is
+        old enough to have been abandoned, which would refuse every later
+        review of the task forever.
+        """
+        workers = data.get("workers", {}).values()
+        for other in data.get("tasks", {}).values():
+            if other.get("role") != "reviewer" or other.get("reviews") != reviews:
+                continue
+            starting = other.get("status") in {"created", "allocated"} and not cls.reviewer_start_abandoned(
+                data, other
+            )
+            running = other.get("status") == "running" and any(
+                worker.get("task_id") == other["id"] and worker.get("status") == "running"
+                for worker in workers
+            )
+            if starting or running:
+                raise HelmError(
+                    f"task {reviews} already has a reviewer ({other['id']}, "
+                    f"{other.get('status')}); wait for it, or stop it first. A project "
+                    "with a task lead already runs this loop -- driving it from the "
+                    "coordinator as well starts a second one."
+                )
+
     def create_task(
         self,
         project_id: str,
@@ -536,6 +585,7 @@ class LifecycleMixin:
         blocked_by: list[str] | None = None,
         adopt_dirty_base: bool = False,
     ) -> dict[str, Any]:
+        whole_brief = brief
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("task brief is required")
@@ -754,7 +804,13 @@ class LifecycleMixin:
                             f"{domain_reason}; recorded as this project's default "
                             f"(change it with helm project domain {project['id']} <domain-id>)"
                         )
+                    if role == "reviewer" and reviews:
+                        self._refuse_second_reviewer_locked(data, reviews)
                     task_id = new_id("t")
+                    if brief_cut:
+                        brief, brief_cut = _bounded_brief(
+                            whole_brief, spill=self.store.directory / "briefs" / f"{task_id}.md"
+                        )
                     if role == "worker" and not read_only and self.caller_role() == "foreman":
                         # The authoritative check-and-consume: phase 1 above
                         # already fast-failed on an unsettled or already-spent

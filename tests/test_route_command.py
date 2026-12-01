@@ -589,12 +589,12 @@ class RouteCommandTests(HelmTestCase):
         helm_root = self._helm_root("route-adopt-root")
         coordinator, project = self._project_root(helm_root, "route-adopt")
         orphan = coordinator.create_task(project["id"], "fix the export", ticket="TICKET-55")
-        # A dead lead's work, not the root's: root-driven work is never orphaned.
-        with coordinator.store.locked() as data:
-            data["tasks"][orphan["id"]]["driven_by"] = None
         worker = coordinator.launch_worker(
             orphan["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
         )
+        # A dead lead's work, not the root's: root-driven work is never orphaned.
+        with coordinator.store.locked() as data:
+            data["tasks"][orphan["id"]]["driven_by"] = None
 
         def stop() -> None:
             with contextlib.suppress(HelmError):

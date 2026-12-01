@@ -981,6 +981,7 @@ class LaunchMixin:
         if existing and not task.get("rounds"):
             raise HelmError("this task already has a worker assignment")
         workspace = self._verify_workspace_record(data, project, task)
+        self.root_takes_driverless_locked(data, task)
         # A Herdr pane gives the worker a real terminal, so an agent CLI is
         # started in its interactive form there and in its print form on the
         # process fallback, where a full-screen TUI would only emit escape
@@ -1465,6 +1466,7 @@ class LaunchMixin:
         foreman is driving is refused the same way a fresh worker task is,
         until the requirement and solution gates are decided.
         """
+        whole_brief = brief
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("a round needs its own brief")
@@ -1528,8 +1530,14 @@ class LaunchMixin:
                     data, task["project_id"], consume_for_task_id=task_id
                 )
             project = self._project(data, task["project_id"])
+            self.root_takes_driverless_locked(data, task)
             was_read_only = bool(task.get("read_only"))
             rounds = task.setdefault("rounds", [])
+            if brief_cut:
+                brief, brief_cut = _bounded_brief(
+                    whole_brief,
+                    spill=self.store.directory / "briefs" / f"{task_id}-round-{len(rounds) + 2}.md",
+                )
             rounds.append({
                 "brief": task["brief"], "ended_at": now(),
                 "brief_truncated": task.get("brief_truncated"),
