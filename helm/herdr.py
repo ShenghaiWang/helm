@@ -22,7 +22,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 from .naming import task_name, ticket_of
 from .paths import turns_runner_lock_held
-from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy
+from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy, spill_text
 from .core import (
     Coordinator,
     HelmError,
@@ -1934,9 +1934,19 @@ class HerdrAdapter:
             rounds = int(policy["review_rounds"])
         if reviewer_effort is None:
             reviewer_effort = policy.get("reviewer_effort")
-        author = next(
-            (w for w in data["workers"].values() if w["task_id"] == task_id), None
-        )
+        # The current session, not the first one ever recorded: a task
+        # continued for another round has a newer author, and findings sent
+        # to the first went to a session that had already ended.
+        authors = [w for w in data["workers"].values() if w["task_id"] == task_id]
+        author = max(
+            enumerate(authors),
+            key=lambda pair: (
+                pair[1].get("status") == "running",
+                str(pair[1].get("started_at") or pair[1].get("created_at") or ""),
+                pair[0],
+            ),
+            default=(0, None),
+        )[1]
         if author is None:
             raise HelmError(f"task {task_id} has no worker to review")
         # Resolved once, before any reviewer starts, so every round of this
@@ -2118,9 +2128,18 @@ class HerdrAdapter:
                     # list for.
                     ticket=task.get("ticket"),
                 )
-                reviewer_worker = self.launch_task(
-                    review_task["id"], choice["command"], wait=False
-                )
+                try:
+                    reviewer_worker = self.launch_task(
+                        review_task["id"], choice["command"], wait=False
+                    )
+                except Exception:
+                    # Left `created`, it would count as a reviewer mid-start
+                    # and refuse every later review of this task.
+                    with self.coordinator.store.locked() as failed_state:
+                        failed = failed_state["tasks"].get(review_task["id"])
+                        if failed is not None and failed.get("status") in {"created", "allocated"}:
+                            failed["status"] = "failed"
+                    raise
             else:
                 # Prepared above: the commit is pinned, the diff file the
                 # reviewer was told to read holds exactly it, and the round is
@@ -3213,7 +3232,10 @@ class HerdrAdapter:
         contract = self.coordinator.confirmed_contract_for(task_id, data=data)
         amendments = self.coordinator.contract_amendments_for(task_id, data)
         if not contract.get("requirement") and not amendments:
-            return ""
+            return self._fit_contract_section(
+                task_id, self._ASKED_HEADER, self._asked_body(data, task_id),
+                name="what the author was asked", file="asked.md", room=room,
+            )
         body = ""
         if contract.get("requirement"):
             body += f"Requirement: {contract['requirement'].strip()}\n"
@@ -3230,26 +3252,54 @@ class HerdrAdapter:
                     f"Commander amendment {number} ({amendment.get('at') or 'undated'}): "
                     f"{str(amendment['text']).strip()}\n"
                 )
-        whole = self._CONTRACT_HEADER + body + "\n"
+        return self._fit_contract_section(
+            task_id, self._CONTRACT_HEADER, body,
+            name="the contract", file="contract.md", room=room,
+        )
+
+    _ASKED_HEADER = (
+        "WHAT THE AUTHOR WAS ASKED. No contract was confirmed for this task, so "
+        "these are the briefs its author worked from, oldest round first. Judge "
+        "the change against them: work that is correct but does not do what "
+        "was asked, or does more than it, is a finding.\n"
+    )
+
+    @staticmethod
+    def _asked_body(data: dict[str, Any], task_id: str) -> str:
+        task = data.get("tasks", {}).get(task_id) or {}
+        briefs = [str(entry.get("brief") or "") for entry in task.get("rounds") or []]
+        briefs.append(str(task.get("brief") or ""))
+        return "".join(
+            f"Round {number} brief:\n{brief.strip()}\n\n"
+            for number, brief in enumerate(briefs, 1)
+            if brief.strip()
+        )
+
+    def _fit_contract_section(
+        self, task_id: str, header: str, body: str, *, name: str, file: str, room: int | None
+    ) -> str:
+        """`header` and `body` whole when they fit in `room`, else an excerpt
+        and the path of a Helm-private file holding all of the body."""
+        if not body:
+            return ""
+        whole = header + body + "\n"
         if room is None or len(whole) <= room:
             return whole
-        target = self.coordinator.store.directory / "reviews" / task_id / "contract.md"
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(body, encoding="utf-8")
+        target = self.coordinator.store.directory / "reviews" / task_id / file
+        if spill_text(target, body):
             pointer = (
-                f"\n[...the contract is longer than this brief can hold; Helm wrote "
+                f"\n[...{name} is longer than this brief can hold; Helm wrote "
                 f"ALL of it to\n  {target}\nREAD THAT FILE before judging the change "
                 "-- the excerpt above is only its beginning.]\n\n"
             )
-        except OSError:
+        else:
             pointer = (
-                "\n[...the contract is longer than this brief can hold and Helm "
+                f"\n[...{name} is longer than this brief can hold and Helm "
                 "could not write it to a file; ask for the rest before judging "
                 "the change.]\n\n"
             )
-        keep = max(0, room - len(self._CONTRACT_HEADER) - len(pointer))
-        return self._CONTRACT_HEADER + body[:keep] + pointer
+        keep = max(0, room - len(header) - len(pointer))
+        return header + body[:keep] + pointer
 
     #: Shown where a section of a reviewer's brief was cut to fit.
     _REVIEW_SECTION_CUT = (

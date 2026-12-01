@@ -511,6 +511,32 @@ class LifecycleMixin:
                 waiting.append(blocker_id)
         return waiting
 
+    @staticmethod
+    def _refuse_second_reviewer_locked(data: dict[str, Any], reviews: str) -> None:
+        """One reviewer per reviewed task, checked where the task is minted.
+
+        The review loop's own check ran seconds before this lock, and counted
+        only a running session, so two loops started together both passed it
+        and put two reviewers on one commit. A reviewer created or allocated
+        but not yet launched is the other loop's, mid-start.
+        """
+        workers = data.get("workers", {}).values()
+        for other in data.get("tasks", {}).values():
+            if other.get("role") != "reviewer" or other.get("reviews") != reviews:
+                continue
+            starting = other.get("status") in {"created", "allocated"}
+            running = other.get("status") == "running" and any(
+                worker.get("task_id") == other["id"] and worker.get("status") == "running"
+                for worker in workers
+            )
+            if starting or running:
+                raise HelmError(
+                    f"task {reviews} already has a reviewer ({other['id']}, "
+                    f"{other.get('status')}); wait for it, or stop it first. A project "
+                    "with a task lead already runs this loop -- driving it from the "
+                    "coordinator as well starts a second one."
+                )
+
     def create_task(
         self,
         project_id: str,
@@ -755,6 +781,8 @@ class LifecycleMixin:
                             f"{domain_reason}; recorded as this project's default "
                             f"(change it with helm project domain {project['id']} <domain-id>)"
                         )
+                    if role == "reviewer" and reviews:
+                        self._refuse_second_reviewer_locked(data, reviews)
                     task_id = new_id("t")
                     if brief_cut:
                         brief, brief_cut = _bounded_brief(

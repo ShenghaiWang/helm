@@ -2852,3 +2852,55 @@ class AProjectThatDeclinedReviewRefusesTheReviewerTaskTests(HelmTestCase):
     def test_a_non_boolean_setting_is_refused_at_discovery(self) -> None:
         with self.assertRaisesRegex(HelmError, r"review must be true or false"):
             self._project("badreview", {"review": "never"})
+
+
+class OneReviewerAndWhatItJudgesTests(HelmTestCase):
+    _artifact_task = ReviewTests._artifact_task
+    _captured_reviewer_brief = ReviewTests._captured_reviewer_brief
+
+    def test_a_second_reviewer_for_one_task_is_refused_while_the_first_starts(self) -> None:
+        """Two review loops started together both passed a check made before the lock."""
+        _, worker = self._artifact_task("tworeviewers")
+        task_id = worker["task_id"]
+        project_id = worker["project_id"]
+
+        def reviewer():
+            return self.coordinator.create_task(
+                project_id, "review it", role="reviewer", reviews=task_id, read_only=True
+            )
+
+        first = reviewer()
+        with self.assertRaisesRegex(HelmError, "already has a reviewer"):
+            reviewer()
+        session = self.coordinator.prepare_external_worker(
+            first["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        with self.assertRaisesRegex(HelmError, "already has a reviewer"):
+            reviewer()
+        self.coordinator.record_worker_message(session["id"], "result", "APPROVED")
+        self.assertEqual(reviewer()["reviews"], task_id)
+
+    def test_a_reviewer_without_a_contract_is_shown_what_the_author_was_asked(self) -> None:
+        task, worker = self._artifact_task("askedbrief")
+        self.coordinator.record_worker_message(worker["id"], "result", "done")
+        self.coordinator.continue_task(task["id"], "second round: also handle the empty case")
+        brief = self._captured_reviewer_brief(task)
+        self.assertTrue(brief.startswith("WHAT THE AUTHOR WAS ASKED"), brief[:200])
+        self.assertIn("Round 1 brief:\nthe change under review", brief)
+        self.assertIn("Round 2 brief:\nsecond round: also handle the empty case", brief)
+
+    def test_the_review_loop_takes_the_tasks_current_author(self) -> None:
+        """The first worker ever recorded had ended; findings went nowhere."""
+        task, first = self._artifact_task("currentauthor")
+        self.coordinator.record_worker_message(first["id"], "result", "done")
+        self.coordinator.continue_task(task["id"], "another round")
+        second = self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        with self.coordinator.store.locked() as data:
+            data["workers"][first["id"]]["agent_id"] = "first-author"
+            data["workers"][second["id"]]["agent_id"] = "current-author"
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        with mock.patch.object(
+            self.coordinator, "pick_reviewer_agent", side_effect=HelmError("stop")
+        ) as pick, self.assertRaises(HelmError):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.01)
+        self.assertEqual(pick.call_args.args[0], "current-author")
