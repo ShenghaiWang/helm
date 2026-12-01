@@ -198,3 +198,83 @@ class MergeRebaseTests(HelmTestCase):
         self.assertEqual(record["status"], "approval-needed")
         self.assertIsNone(record["approval"])
         self.assertFalse((root / "change.txt").exists())
+
+    def test_a_base_rewritten_under_the_task_refuses_rather_than_reintroducing_dropped_commits(self) -> None:
+        root = self.repo("rewritten")
+        (root / "secret.txt").write_text("leaked\n")
+        self._run_git(root, "add", "secret.txt")
+        self._run_git(root, "commit", "-qm", "oops")
+        project = self.coordinator.register_project("rewritten", str(root), project_id="rewritten")
+        task = self.coordinator.create_task(project["id"], "commit a change")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps([{"change.txt": "worker\n"}])]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"rewritten.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+        self.assertFalse((root / "secret.txt").exists())
+
+    def test_a_pending_rebase_from_another_revision_than_the_approval_is_discarded(self) -> None:
+        root, task = self._approved("stale-pending", [{"change.txt": "worker\n"}])
+        base_tip = self._advance_base(root, {"other.txt": "base\n"})
+        self._crash_on(task, lambda args: args[:1] == ("read-tree",))
+        with self.coordinator.store.locked() as data:
+            approval = data["tasks"][task["id"]]["approval"]
+            approval["revision"] = approval["branch_tip"] = base_tip
+        with self.assertRaisesRegex(SafetyError, r"pending rebase"):
+            self.coordinator.merge_task(task["id"])
+        record = self.coordinator.inspect_task(task["id"])["task"]
+        self.assertNotIn("pending_rebase", record["approval"])
+        self.assertFalse((root / "change.txt").exists())
+
+    def test_the_patch_fingerprint_covers_binary_content(self) -> None:
+        root = self.repo("binary")
+        base = self._run_git(root, "rev-parse", "HEAD")
+        tips = []
+        for content in (b"\x00one\x00", b"\x00two\x00"):
+            self._run_git(root, "checkout", "-q", "--detach", base)
+            (root / "blob.bin").write_bytes(content)
+            self._run_git(root, "add", "blob.bin")
+            self._run_git(root, "commit", "-qm", "binary")
+            tips.append(self._run_git(root, "rev-parse", "HEAD"))
+        self.assertNotEqual(
+            protection._patch_fingerprint(root, base, tips[0]),
+            protection._patch_fingerprint(root, base, tips[1]),
+        )
+
+    def test_a_rebase_that_would_overwrite_an_ignored_file_refuses(self) -> None:
+        root = self.repo("ignored")
+        (root / ".gitignore").write_text("*.out\n")
+        self._run_git(root, "add", ".gitignore")
+        self._run_git(root, "commit", "-qm", "ignore outputs")
+        project = self.coordinator.register_project("ignored", str(root), project_id="ignored")
+        task = self.coordinator.create_task(project["id"], "commit a change")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps([{"change.txt": "worker\n"}])]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        output = Path(task["workspace"]) / "render.out"
+        output.write_text("the worker's build output\n")
+        (root / "render.out").write_text("the base's file\n")
+        self._run_git(root, "add", "-f", "render.out")
+        self._run_git(root, "commit", "-qm", "track an output")
+        with self.assertRaisesRegex(SafetyError, r"render\.out"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self.assertEqual(output.read_text(), "the worker's build output\n")
+        self._assert_untouched(task, reviewed)
+
+    def test_a_signing_configuration_does_not_break_the_replay(self) -> None:
+        root, task = self._approved("signing", [{"change.txt": "worker\n"}])
+        self._advance_base(root, {"other.txt": "base\n"})
+        self._run_git(root, "config", "commit.gpgsign", "true")
+        self._run_git(root, "config", "gpg.program", str(Path(self.temp.name) / "no-such-gpg"))
+        self.assertEqual(self.coordinator.merge_task(task["id"], rebase=True)["status"], "merged")

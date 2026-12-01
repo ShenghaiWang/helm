@@ -72,6 +72,7 @@ _REPLAY_CONFIG = (
     "-c", "core.hooksPath=/dev/null",
     "-c", "rebase.updateRefs=false",
     "-c", "rebase.autoSquash=false",
+    "-c", "commit.gpgsign=false",
 )
 #: One diff rendering for both sides of the comparison, whatever the
 #: commander's own git configuration says about colour, renames or drivers.
@@ -103,12 +104,12 @@ def _patch_fingerprint(cwd: Path, base: str, tip: str) -> dict[str, Any]:
     also digested with only its positions removed (blob ids and hunk line
     numbers), which are the parts a moved base legitimately changes.
     """
-    log = _git_bytes(cwd, "log", "--reverse", "-p", *_PATCH_DIFF, "--format=commit %H", f"{base}..{tip}")
+    log = _git_bytes(cwd, "log", "--reverse", "-p", "--binary", *_PATCH_DIFF, "--format=commit %H", f"{base}..{tip}")
     commits = [
         line.split()[0].decode()
         for line in _git_bytes(cwd, "patch-id", "--stable", stdin=log).splitlines()
     ]
-    diff = _git_bytes(cwd, "diff", *_PATCH_DIFF, base, tip)
+    diff = _git_bytes(cwd, "diff", "--binary", *_PATCH_DIFF, base, tip)
     whole = _git_bytes(cwd, "patch-id", "--stable", stdin=diff).split()
     positionless = re.sub(rb"(?m)^index [^\n]*\n", b"", diff)
     positionless = re.sub(rb"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", b"@@", positionless)
@@ -120,6 +121,18 @@ def _patch_fingerprint(cwd: Path, base: str, tip: str) -> dict[str, Any]:
     }
 
 
+def _ignored_collisions(cwd: Path, tip: str) -> list[str]:
+    """Ignored untracked files in `cwd` at a path `tip` tracks, which `read-tree -u` would overwrite."""
+    tracked = set(_git(cwd, "ls-tree", "-r", "--name-only", tip).splitlines())
+    tracked_dirs = {str(parent) for path in tracked for parent in Path(path).parents}
+    ignored = _git(cwd, "ls-files", "-o", "-i", "--exclude-standard").splitlines()
+    return [
+        path for path in ignored
+        if path in tracked or path in tracked_dirs
+        or any(str(parent) in tracked for parent in Path(path).parents)
+    ]
+
+
 def _replay_onto(cwd: Path, onto: str, old_base: str, tip: str) -> str | None:
     """Rebase `old_base..tip` onto `onto` in a scratch worktree; the new tip, or None on conflict.
 
@@ -127,12 +140,15 @@ def _replay_onto(cwd: Path, onto: str, old_base: str, tip: str) -> str | None:
     the reviewed branch exactly as it was; the worst residue is a stale
     scratch registration under the system temp directory.
     """
+    config = _REPLAY_CONFIG
+    if _git(cwd, "var", "GIT_COMMITTER_IDENT", check=False) == "":
+        config += ("-c", "user.name=Helm", "-c", "user.email=helm@localhost")
     scratch = Path(tempfile.mkdtemp(prefix="helm-rebase-"))
     tree = scratch / "tree"
     try:
-        _git(cwd, *_REPLAY_CONFIG, "worktree", "add", "--quiet", "--detach", str(tree), tip)
+        _git(cwd, *config, "worktree", "add", "--quiet", "--detach", str(tree), tip)
         replay = subprocess.run(
-            ["git", "-C", str(tree), *_REPLAY_CONFIG, "rebase", "--quiet", "--onto", onto, old_base],
+            ["git", "-C", str(tree), *config, "rebase", "--quiet", "--onto", onto, old_base],
             capture_output=True, text=True,
         )
         if replay.returncode == 0:
@@ -2427,7 +2443,23 @@ class ProtectionMixin:
                 f"round that records that evidence: {next_step}; then helm task evidence and "
                 f"helm task approve {task_id}"
             )
-        old_base = _git(workspace, "merge-base", base_tip, reviewed)
+        # The cut point the reviewed range was approved against, never one
+        # derived from the base as it is now: a base rewritten to drop
+        # commits the task was cut on (a leaked secret, reset away) has an
+        # older merge-base, which would fold those commits into "reviewed"
+        # and replay them back in under this approval.
+        old_base = task["approval"].get("rebased_onto") or task.get("base_revision") or ""
+        if not (
+            old_base
+            and _is_ancestor(workspace, old_base, reviewed)
+            and _git(workspace, "merge-base", base_tip, reviewed) == old_base
+        ):
+            raise SafetyError(
+                f"refusing --rebase: {base} was rewritten under {branch}, so it no longer contains "
+                f"the cut point {old_base[:10] or '(unrecorded)'} the reviewed commits sit on; "
+                f"{unchanged}. Rebase it in a round and re-approve: {next_step}; "
+                f"then helm task approve {task_id}"
+            )
         if _git(workspace, "rev-list", "--merges", f"{old_base}..{reviewed}"):
             raise SafetyError(
                 f"refusing --rebase: {branch} contains merge commits, which a replay would flatten; "
@@ -2487,6 +2519,13 @@ class ProtectionMixin:
         branch_tip = _git(workspace, "rev-parse", "--verify", "--quiet", ref, check=False)
         if _git(workspace, "symbolic-ref", "--quiet", "HEAD", check=False) != ref:
             return
+        if reviewed != approval.get("revision", approval.get("branch_tip")):
+            del approval["pending_rebase"]
+            self.store.save(data)
+            raise SafetyError(
+                f"refusing merge: a pending rebase from {reviewed[:10]} does not start at the approved "
+                f"revision, so it was discarded; re-review is required: helm task approve {task['id']}"
+            )
         if branch_tip == reviewed and not forward:
             # Nothing moved before the crash: this merge decides afresh.
             del approval["pending_rebase"]
@@ -2497,6 +2536,15 @@ class ProtectionMixin:
             or _patch_fingerprint(workspace, onto, new_tip) != pending["fingerprint"]
         ):
             return
+        clobbered = _ignored_collisions(workspace, new_tip)
+        if clobbered:
+            if branch_tip == reviewed:
+                del approval["pending_rebase"]
+                self.store.save(data)
+            raise SafetyError(
+                f"refusing --rebase: {onto[:10]} tracks {', '.join(clobbered)}, which the task worktree "
+                "holds as ignored untracked file(s) a rebase would overwrite; move them aside and retry"
+            )
         if branch_tip == reviewed:
             if not self._workspace_clean(workspace):
                 return
