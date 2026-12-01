@@ -15,9 +15,10 @@ knowledge that is composed per task and learns across projects.
 ## Quickstart
 
 You need Python 3.10 or newer, git, and at least one agent CLI on your
-`PATH`. Helm ships launch definitions for six: [Claude Code](https://claude.com/claude-code),
+`PATH`. Helm ships launch definitions for eight: [Claude Code](https://claude.com/claude-code),
 [Codex CLI](https://github.com/openai/codex), [Cursor CLI](https://cursor.com),
-[pi](https://pi.dev), [opencode](https://opencode.ai) and omp. Optional:
+[pi](https://pi.dev), [opencode](https://opencode.ai), omp, Devin CLI and
+Antigravity CLI (`agy`). Optional:
 the [GitHub CLI](https://cli.github.com) for pull-request delivery, and the
 Herdr terminal for one pane per agent (without it, agents run as plain
 processes; see [docs/herdr.md](docs/herdr.md)).
@@ -189,7 +190,7 @@ check outside the conversation.
 transcripts, review rounds and catches, human interventions by kind — on the
 record, per task.
 
-**Any agent CLI, none required.** Built-in launch definitions for six
+**Any agent CLI, none required.** Built-in launch definitions for eight
 runtimes, and a plain process fallback when the Herdr terminal is not there.
 Local-first: the repository itself plus an optional command, no service.
 

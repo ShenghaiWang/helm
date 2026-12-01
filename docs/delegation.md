@@ -179,6 +179,10 @@ and stops a reviewer that has already failed or blocked before launching its
 replacement. The refusal is a backstop; the boundary is knowing which of you
 is driving.
 
+Within that one task's bounded review loop, keep the author and reviewer
+sessions live and send each round back to the same two sessions while their
+panes still exist. Never carry either session into another task.
+
 ## Tasks that wait on other tasks
 
 `helm task create ... --blocked-by <task-id>` records that a task builds on
