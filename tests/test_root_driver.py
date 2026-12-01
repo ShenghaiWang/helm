@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 from unittest import mock
@@ -432,3 +433,23 @@ class RootDriverTests(HelmTestCase):
         stood = self.coordinator.stand_down_idle_foreman(project["id"])
         self.assertEqual(stood["id"], lead["id"])
         self.assertEqual(self.coordinator.driver_resolution(task["id"]), (None, "root"))
+
+    def test_no_saved_state_shows_a_stood_down_lead_still_driving(self) -> None:
+        """The hand-over ran in its own lock after the stand-down's, so a reader
+        between the two saw an ended lead's work with no driver."""
+        project, lead, task = self._lead_with_task("onelock")
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["pid"] = None
+        saved: list[dict] = []
+        real_save = self.coordinator.store.save
+
+        def snapshot(data, *args, **kwargs):
+            saved.append(copy.deepcopy(data))
+            return real_save(data, *args, **kwargs)
+
+        with mock.patch.object(self.coordinator.store, "save", side_effect=snapshot):
+            self.coordinator.stand_down_idle_foreman(project["id"])
+        ended = [state for state in saved if state["workers"][lead["id"]]["status"] != "running"]
+        self.assertTrue(ended)
+        for state in ended:
+            self.assertEqual(state["tasks"][task["id"]].get("driven_by"), "root")

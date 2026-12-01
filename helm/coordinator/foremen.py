@@ -187,45 +187,48 @@ class ForemenMixin:
         as orphaned, and appoints another lead -- which the root stops, and
         round again. Returns the ids of the tasks handed over.
         """
-        handed: list[str] = []
         with self.store.locked() as data:
-            lead = data.get("workers", {}).get(lead_worker_id) or {}
-            lead_task_id = str(lead.get("task_id") or "")
-            lead_task = data.get("tasks", {}).get(lead_task_id) or {}
-            if lead_task.get("role") != "foreman":
-                return handed
-            gates = lead_task.get("gates") or {}
-            bound = {gates.get("bound_task_id")} | set((gates.get("spent") or {}).keys())
-            for task in data.get("tasks", {}).values():
-                if task.get("role") == "foreman" or task.get("project_id") != lead_task.get("project_id"):
-                    continue
-                # Delivered or discarded work needs no driver. Everything
-                # else does, an open PR and a held approval included: those
-                # are what the PR waker and the release act on next.
-                if task.get("status") in _DELIVERED_OR_DROPPED:
-                    continue
-                adopter = str(task.get("adopted_by") or "")
-                # The adopter is this lead when it is any session of this
-                # lead's TASK: a continued lead keeps its id on the record
-                # while its session id changes, and judging by session alone
-                # read a replacement session's adopted work as somebody else's.
-                adopter_task = str((data.get("workers", {}).get(adopter) or {}).get("task_id") or "")
-                same_lead = bool(adopter) and (adopter == lead_worker_id or adopter_task == lead_task_id)
-                # Adoption by another lead outranks this lead's history, as
-                # it does in `driver_resolution`; that work stays that lead's.
-                if adopter and not same_lead:
-                    continue
-                mine = (
-                    same_lead
-                    or task.get("created_by") == lead_worker_id
-                    or task.get("created_by_task") == lead_task_id
-                    or task.get("id") in bound
-                )
-                if not mine:
-                    continue
-                task["driven_by"] = "root"
-                task["adopted_by"] = None
-                handed.append(task["id"])
+            return self._hand_lead_work_to_root_locked(data, lead_worker_id)
+
+    def _hand_lead_work_to_root_locked(self, data: dict[str, Any], lead_worker_id: str) -> list[str]:
+        handed: list[str] = []
+        lead = data.get("workers", {}).get(lead_worker_id) or {}
+        lead_task_id = str(lead.get("task_id") or "")
+        lead_task = data.get("tasks", {}).get(lead_task_id) or {}
+        if lead_task.get("role") != "foreman":
+            return handed
+        gates = lead_task.get("gates") or {}
+        bound = {gates.get("bound_task_id")} | set((gates.get("spent") or {}).keys())
+        for task in data.get("tasks", {}).values():
+            if task.get("role") == "foreman" or task.get("project_id") != lead_task.get("project_id"):
+                continue
+            # Delivered or discarded work needs no driver. Everything
+            # else does, an open PR and a held approval included: those
+            # are what the PR waker and the release act on next.
+            if task.get("status") in _DELIVERED_OR_DROPPED:
+                continue
+            adopter = str(task.get("adopted_by") or "")
+            # The adopter is this lead when it is any session of this
+            # lead's TASK: a continued lead keeps its id on the record
+            # while its session id changes, and judging by session alone
+            # read a replacement session's adopted work as somebody else's.
+            adopter_task = str((data.get("workers", {}).get(adopter) or {}).get("task_id") or "")
+            same_lead = bool(adopter) and (adopter == lead_worker_id or adopter_task == lead_task_id)
+            # Adoption by another lead outranks this lead's history, as
+            # it does in `driver_resolution`; that work stays that lead's.
+            if adopter and not same_lead:
+                continue
+            mine = (
+                same_lead
+                or task.get("created_by") == lead_worker_id
+                or task.get("created_by_task") == lead_task_id
+                or task.get("id") in bound
+            )
+            if not mine:
+                continue
+            task["driven_by"] = "root"
+            task["adopted_by"] = None
+            handed.append(task["id"])
         return handed
 
     def hand_root_work_to_lead(
@@ -866,8 +869,9 @@ class ForemenMixin:
                 self.raise_delivery_decision_for_project(
                     project_id, data=locked, source="Task lead stood down"
                 )
-            stood_down = dict(worker)
-        # The work it drove is the root's now, as on a root `worker stop`;
-        # left naming the ended lead, it read as orphaned and got a new lead.
-        self.hand_lead_work_to_root(stood_down["id"])
-        return stood_down
+            # The work it drove is the root's now, as on a root `worker
+            # stop`; left naming the ended lead, it read as orphaned and got
+            # a new lead. In this lock, so no reader sees the lead ended and
+            # its work still naming it.
+            self._hand_lead_work_to_root_locked(locked, worker["id"])
+            return dict(worker)
