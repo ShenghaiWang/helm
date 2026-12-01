@@ -278,3 +278,51 @@ class MergeRebaseTests(HelmTestCase):
         self._run_git(root, "config", "commit.gpgsign", "true")
         self._run_git(root, "config", "gpg.program", str(Path(self.temp.name) / "no-such-gpg"))
         self.assertEqual(self.coordinator.merge_task(task["id"], rebase=True)["status"], "merged")
+
+    def test_a_base_rewritten_after_a_round_rebased_the_branch_onto_it_refuses(self) -> None:
+        root = self.repo("round-rebased")
+        project = self.coordinator.register_project("round-rebased", str(root), project_id="round-rebased")
+        task = self.coordinator.create_task(project["id"], "commit a change")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps([{"change.txt": "worker\n"}])]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        cut = self._run_git(root, "rev-parse", "HEAD")
+        self._advance_base(root, {"secret.txt": "leaked\n"})
+        # A later round rebased the branch onto the base holding the secret,
+        # so the reviewer's base..branch diff never showed it.
+        self._run_git(Path(task["workspace"]), "rebase", "-q", task["base_branch"])
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        self._run_git(root, "reset", "-q", "--hard", cut)
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"rewritten.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+        self.assertFalse((root / "secret.txt").exists())
+
+    def test_an_approval_without_its_base_refuses_rebase(self) -> None:
+        root, task = self._approved("unrecorded", [{"change.txt": "worker\n"}])
+        reviewed = self._tip(task)
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.coordinator.store.locked() as data:
+            del data["tasks"][task["id"]]["approval"]["base_at_approval"]
+        with self.assertRaisesRegex(SafetyError, r"does not record the base.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+
+    def test_ignored_collisions_fold_case_on_a_case_insensitive_checkout(self) -> None:
+        root = self.repo("casefold")
+        (root / ".gitignore").write_text("*.out\n")
+        (root / "Render.out").write_text("tracked\n")
+        self._run_git(root, "add", ".gitignore")
+        self._run_git(root, "add", "-f", "Render.out")
+        self._run_git(root, "commit", "-qm", "track an output")
+        tip = self._run_git(root, "rev-parse", "HEAD")
+        self._run_git(root, "rm", "-q", "--cached", "Render.out")
+        self._run_git(root, "commit", "-qm", "untrack")
+        (root / "Render.out").unlink()
+        (root / "render.out").write_text("ignored\n")
+        self._run_git(root, "config", "core.ignorecase", "true")
+        self.assertEqual(protection._ignored_collisions(root, tip), ["render.out"])

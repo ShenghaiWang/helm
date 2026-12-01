@@ -123,13 +123,15 @@ def _patch_fingerprint(cwd: Path, base: str, tip: str) -> dict[str, Any]:
 
 def _ignored_collisions(cwd: Path, tip: str) -> list[str]:
     """Ignored untracked files in `cwd` at a path `tip` tracks, which `read-tree -u` would overwrite."""
-    tracked = set(_git(cwd, "ls-tree", "-r", "--name-only", tip).splitlines())
+    # On a case-insensitive checkout `Foo` and `foo` are one file.
+    fold = str.casefold if _git(cwd, "config", "--bool", "core.ignorecase", check=False) == "true" else str
+    tracked = {fold(path) for path in _git(cwd, "ls-tree", "-r", "--name-only", tip).splitlines()}
     tracked_dirs = {str(parent) for path in tracked for parent in Path(path).parents}
     ignored = _git(cwd, "ls-files", "-o", "-i", "--exclude-standard").splitlines()
     return [
         path for path in ignored
-        if path in tracked or path in tracked_dirs
-        or any(str(parent) in tracked for parent in Path(path).parents)
+        if fold(path) in tracked or fold(path) in tracked_dirs
+        or any(str(parent) in tracked for parent in Path(fold(path)).parents)
     ]
 
 
@@ -2010,6 +2012,12 @@ class ProtectionMixin:
             revision = _git(workspace, "rev-parse", "HEAD")
             branch_tip = _git(workspace, "rev-parse", f"refs/heads/{task['branch']}")
             tree = _git(workspace, "rev-parse", "HEAD^{tree}")
+            # The cut point the reviewer's base..branch diff was relative to.
+            # A round may have rebased the branch since the task was cut, so
+            # this is what `--rebase` replays from, never `base_revision`.
+            base_at_approval = _git(
+                workspace, "merge-base", f"refs/heads/{task['base_branch']}", revision, check=False
+            )
             task["approval"] = {
                 "approved_at": now(),
                 "note": _safe_text(note),
@@ -2018,6 +2026,7 @@ class ProtectionMixin:
                 "branch_tip": branch_tip,
                 "revision": revision,
                 "tree": tree,
+                "base_at_approval": base_at_approval,
                 # Which authority approved this: a person answering now, or a
                 # standing grant they wrote earlier. Both are recorded; the
                 # binding to revision and tree is identical either way.
@@ -2448,7 +2457,13 @@ class ProtectionMixin:
         # commits the task was cut on (a leaked secret, reset away) has an
         # older merge-base, which would fold those commits into "reviewed"
         # and replay them back in under this approval.
-        old_base = task["approval"].get("rebased_onto") or task.get("base_revision") or ""
+        old_base = task["approval"].get("rebased_onto") or task["approval"].get("base_at_approval") or ""
+        if not old_base:
+            raise SafetyError(
+                f"refusing --rebase: this approval does not record the base its review was relative "
+                f"to, so the reviewed range cannot be told apart from {base}; {unchanged}. Rebase it "
+                f"in a round and re-approve: {next_step}; then helm task approve {task_id}"
+            )
         if not (
             old_base
             and _is_ancestor(workspace, old_base, reviewed)
@@ -2456,7 +2471,7 @@ class ProtectionMixin:
         ):
             raise SafetyError(
                 f"refusing --rebase: {base} was rewritten under {branch}, so it no longer contains "
-                f"the cut point {old_base[:10] or '(unrecorded)'} the reviewed commits sit on; "
+                f"the cut point {old_base[:10]} the reviewed commits sit on; "
                 f"{unchanged}. Rebase it in a round and re-approve: {next_step}; "
                 f"then helm task approve {task_id}"
             )
@@ -2533,6 +2548,7 @@ class ProtectionMixin:
             return
         if (
             branch_tip not in {reviewed, new_tip}
+            or not _is_ancestor(workspace, onto, new_tip)
             or _patch_fingerprint(workspace, onto, new_tip) != pending["fingerprint"]
         ):
             return
@@ -2567,6 +2583,7 @@ class ProtectionMixin:
             "tree": _git(workspace, "rev-parse", f"{new_tip}^{{tree}}"),
             "rebased_from": reviewed,
             "rebased_onto": onto,
+            "base_at_approval": onto,
             "patch_id": fingerprint["patch_id"],
             "rebased_at": now(),
         })

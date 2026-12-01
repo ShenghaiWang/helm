@@ -129,8 +129,13 @@ opt-in; without it nothing is rebased.
 - Verified means the same commits in the same order: each commit's
   `git patch-id --stable`, the whole range's patch-id, and the exact range
   diff with only blob ids and hunk line numbers removed, compared between
-  `merge-base..reviewed-tip` and `base..new-tip`. A base that already holds
-  part of the change drops or alters a commit and fails this check.
+  `base_at_approval..reviewed-tip` and `base..new-tip`. A base that already
+  holds part of the change drops or alters a commit and fails this check.
+- `base_at_approval` is the merge-base of the base branch and the reviewed
+  tip at `helm task approve`: the cut point the reviewer's diff was relative
+  to, even after a round rebased the branch. If the base was rewritten so it
+  no longer sits on that point, or the approval predates the field, `--rebase`
+  refuses rather than replay commits the review never saw.
 - A conflict, a changed patch, or merge commits in the branch refuse with the
   branch and approval untouched, naming the next step:
   `helm task continue <task-id> --state-changing --brief "rebase onto <base>"`.
