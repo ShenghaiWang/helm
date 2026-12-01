@@ -30,11 +30,11 @@ from .core import (
     WORKTREELESS_ROLES,
     _git,
     _safe_text,
-    base_after_merges,
     canonical,
     new_id,
     now,
     project_glyph,
+    resolve_review_base,
 )
 
 #: Task states whose pane is worth keeping open: the reason a task stopped, or
@@ -2090,7 +2090,7 @@ class HerdrAdapter:
                 # attached to it -- never to whatever the branch points at
                 # when the verdict lands, which is a commit the author may
                 # have added after the reviewer stopped reading.
-                review_tip = self._review_round_tip(task)
+                review_tip = self._review_round_tip(task, review_base)
                 # Below the pin, so the freshness verdict compares the author's
                 # evidence with the very commit this round reviews -- not with
                 # whatever the checkout happens to point at.
@@ -3396,12 +3396,13 @@ class HerdrAdapter:
             overflow -= len(section) - len(sections[index])
         return head + "".join(sections)
 
-    def _review_round_tip(self, task: dict[str, Any]) -> str:
+    def _review_round_tip(self, task: dict[str, Any], review_base: str) -> str:
         """The full commit id the task branch points at now, for one review round.
 
         Refused rather than guessed when it cannot be read: a round with no
         pinned commit would have to infer what it reviewed later, which is the
-        inference this exists to remove.
+        inference this exists to remove. The base the round diffs it from is
+        recorded with it, because approval cannot work that out afterwards.
         """
         tip = ""
         workspace = task.get("workspace")
@@ -3417,6 +3418,7 @@ class HerdrAdapter:
                 f"cannot read the commit task {task['id']}'s branch {branch} points at; "
                 "a review must be pinned to one exact commit"
             )
+        self.coordinator._record_review_base(task["id"], tip, review_base)
         return tip
 
     def _prepare_kept_review_round(
@@ -3431,7 +3433,7 @@ class HerdrAdapter:
         round cannot be handed to this reviewer, with nothing moved.
         """
         try:
-            review_tip = self._review_round_tip(task)
+            review_tip = self._review_round_tip(task, review_base)
         except HelmError:
             return None
         _fragment, diff_path = self._precomputed_diff(task, review_base, review_tip)
@@ -3893,80 +3895,16 @@ class HerdrAdapter:
     def _review_target(self, project: dict[str, Any], task: dict[str, Any]) -> str:
         """The commit a review diffs against, having checked there is a diff.
 
-        Two separate false verdicts came out of naming a base *branch* here and
-        trusting the task branch to hold the work.
+        Which commit is `resolve_review_base`'s call.
 
-        A base branch moves. The author measured against the commit it pointed
-        at when the work started; the reviewer resolves the same name an hour
-        later and gets a different tree, then reports a count as wrong when
-        both numbers were right about different bases. Pinning a commit makes
-        both sides measure the same thing.
-
-        Which commit matters. The merge-base is the right answer only when the
-        task branch was cut from the base branch, and Helm cuts it from the
-        project's HEAD -- which can already carry work nobody has merged. On
-        the first review that actually ran, that difference put a stranger's
-        commit inside the diff: two commits and fourteen files reviewed where
-        the author wrote one commit and four, and the whole verdict landed on
-        somebody else's offline-recording change. Helm already records the
-        commit the worktree was cut from, so prefer it, and fall back to the
-        merge-base only when it is missing or no longer an ancestor of the
-        branch -- after a rebase it is neither, and a base outside the branch's
-        history would diff against nothing coherent.
-
-        An empty target is worse and is refused outright. A reviewer handed a
-        branch with no commits truthfully reports that there is nothing to
-        review, Helm reads the leading word as APPROVED, and the result is a
-        confident green over work nobody read -- which is more dangerous than
-        having no review at all.
+        An empty target is refused outright. A reviewer handed a branch with
+        no commits truthfully reports that there is nothing to review, Helm
+        reads the leading word as APPROVED, and the result is a confident
+        green over work nobody read -- which is more dangerous than having no
+        review at all.
         """
         root = canonical(project["root"])
-        base = ""
-        pinned = str(task.get("base_revision") or "").strip()
-        if pinned:
-            # The test is ancestry, not existence, and the difference is not
-            # academic: a rebase leaves the old base a perfectly resolvable
-            # object that is no longer on the branch. Checking only that it
-            # resolved put 426 commits into one review -- the same defect this
-            # code exists to prevent, arriving after the branch moved.
-            #
-            # `merge-base --is-ancestor` answers by exit code, which `_git` does
-            # not surface. Plain `merge-base` prints a sha, and it prints
-            # exactly `pinned` when `pinned` is an ancestor -- so one command
-            # covers ancestry and existence at once: a commit git cannot
-            # resolve yields nothing, which is not equal to `pinned` either.
-            if _git(root, "merge-base", pinned, task["branch"], check=False).strip() == pinned:
-                base = pinned
-                # ...unless the branch merged its base branch back in, which
-                # put 514 files in front of a reviewer judging 25. See
-                # `base_after_merges` for why it only ever moves forward.
-                base = base_after_merges(root, task, pinned) or base
-        if not base:
-            # Prefer the remote-tracking ref over the local branch of the same
-            # name. A local `main` is only as fresh as the last fetch, and a
-            # stale one is not a small error: here it sat 423 commits behind
-            # after four days, so the merge-base against it put 425 commits,
-            # 3,222 files and 172,000 lines in front of a reviewer asked to
-            # judge a four-file change. The change is going to be merged into
-            # the remote branch, so that is the thing to measure against --
-            # and the recorded `base_upstream` names it exactly, rather than
-            # assuming a remote called `origin`, which is wrong for any
-            # project tracking a differently named remote.
-            candidates = []
-            recorded_upstream = str(task.get("base_upstream") or "").strip()
-            if recorded_upstream:
-                candidates.append(recorded_upstream)
-            candidates.append(task["base_branch"])
-            for candidate in candidates:
-                base = _git(
-                    root, "merge-base", candidate, task["branch"], check=False
-                ).strip()
-                if base:
-                    break
-        if not base:
-            # No shared history to diff against -- naming the branch is the
-            # honest fallback, and the emptiness check below still applies.
-            base = task["base_branch"]
+        base = resolve_review_base(root, task)
         commits = _git(
             root, "rev-list", "--count", f"{base}..{task['branch']}", check=False
         ).strip()

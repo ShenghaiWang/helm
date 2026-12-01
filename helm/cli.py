@@ -1659,8 +1659,18 @@ def _build_parser() -> argparse.ArgumentParser:
     amend.add_argument("--text", required=True, help="what the contract now also covers")
     amend.add_argument("--confirm", action="store_true",
         help="required: this is the commander's own scope decision")
-    for name in ("allocate", "inspect", "approve", "merge"):
+    for name in ("allocate", "inspect", "approve"):
         task_commands.add_parser(name).add_argument("task_id")
+    merge_cmd = task_commands.add_parser(
+        "merge", help="commander: fast-forward an approved task branch into its base"
+    )
+    merge_cmd.add_argument("task_id")
+    merge_cmd.add_argument(
+        "--rebase", action="store_true",
+        help="when the base moved on, replay the approved commits onto it and keep the "
+        "approval only if every commit's patch is unchanged; refuses on conflict, and for "
+        "tasks whose approval needed suite evidence",
+    )
     provenance_cmd = task_commands.add_parser(
         "provenance",
         help="print the provenance block a pull request body carries: task, agent, model, effort, reviews, suite",
@@ -4327,7 +4337,14 @@ def _cmd_task(ctx: _Context, args: argparse.Namespace) -> int | None:
     elif args.task_command == "deliver":
         _print_delivery(coordinator.deliver_task_artifacts(args.task_id, force=args.force))
     elif args.task_command == "merge":
-        task = coordinator.merge_task(args.task_id)
+        task = coordinator.merge_task(args.task_id, rebase=args.rebase)
+        rebased = (task.get("approval") or {}).get("rebased_from")
+        if rebased:
+            print(
+                f"Rebased {task['branch']} from {rebased[:12]} onto "
+                f"{task['approval']['rebased_onto'][:12]} with an unchanged patch "
+                f"({task['approval']['patch_id'][:12]})"
+            )
         print(f"Merged task {task['id']} with local fast-forward")
         # A merge moves tracked files only. Without this the rendered
         # video -- the actual product -- stays in the worktree and dies
