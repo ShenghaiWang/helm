@@ -210,9 +210,12 @@ helm gate decide  <lead-task> --type solution    --confirm   # or --skip; root o
 
 The task lead proposes; only the root (the commander, or a capability the root
 configured) may confirm or skip — the same authority boundary that guards
-`approval release`. `helm task create` refuses a `worker`-role task for that
-project until both gates on its lead are decided, unless the task is
-`--read-only` (pure investigation that changes nothing). A material change to
+`approval release`. `helm task create` from a task lead refuses a
+`worker`-role task for that project until both gates on its lead are decided,
+unless the task is `--read-only` (pure investigation that changes nothing).
+The gates bind a lead, not the root: a task the root creates is never refused
+for them. When a lead has a confirmed pair nobody has spent, the root's task
+spends it, so the lead cannot launch a second worker on the same green light. A material change to
 the requirement invalidates both gates; a material change to the solution
 invalidates only the solution gate — propose it again rather than reusing a
 stale decision.
@@ -274,7 +277,7 @@ every change:
 
 | Shape | Review rounds | Effort floor | Evidence before approval |
 | --- | --- | --- | --- |
-| `small` | at most 1, and not required | low, author and reviewer | no |
+| `small` | exactly 1, required before approval or push | low, author and reviewer | no |
 | `standard` (default) | up to 2 | the ordinary ladder | no |
 | `critical` | up to 3 | high, author and reviewer | the full suite's exit and case count recorded with `helm task evidence --cases N` for the final tip |
 
@@ -300,6 +303,39 @@ a string, a colour token; critical for auth, money, data loss, concurrency,
 persistence, a migration, a lock — lives in the `driving-delegated-work`
 domain, and the shape follows what the change touches, not how big the diff
 looks.
+
+### The light path for small work
+
+A `small` state-changing task the root creates skips the requirement and
+solution gates and gets no task lead: the root drives it (`driven_by: root`),
+so launching its worker appoints nobody beside it. Skipping is recorded on the
+task as `gate_waiver` (why, who, when), and `helm task inspect` prints it as
+`gates skipped`. When a lead already holds a confirmed, unspent pair, the
+root's task spends that pair instead and carries no waiver.
+
+What the light path keeps is verification. The worker still runs the
+project's suite and reports the result, one independent review still runs on
+a different model with the shape-against-diff check, and `helm task approve`
+refuses a `small` task until a reviewer has APPROVED its current tip. Merge
+needs that approval, and a push or publish request needs the same review.
+
+The waiver stands on the shape, so a re-shape voids it. Once `helm task shape
+<task> standard|critical` moves a waived task off `small`, approval, push and
+publish are refused until the gates it skipped are decided on the task
+itself:
+
+```sh
+helm gate propose <task> --type requirement --text "Done means ... Out of scope ..."
+helm gate decide  <task> --type requirement --confirm   # or --skip; root only
+helm gate propose <task> --type solution    --text "approach, verification"
+helm gate decide  <task> --type solution    --confirm   # or --skip; root only
+```
+
+The confirmed pair then becomes the contract later review rounds are judged
+against. A lead's small task gets none of this: a lead still clears its gate
+pair before any state-changing worker, whatever the shape, and every
+protected action (approve, merge, push, publish, delete) keeps the same
+root-only authority for a small task as for any other.
 
 ## What a worker may start from
 

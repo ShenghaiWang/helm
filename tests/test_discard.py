@@ -135,6 +135,7 @@ class DiscardTests(HelmTestCase):
             task["id"], [sys.executable, "-c", ""], execution="external"
         )
         self.commit_on_task_branch(task, "to publish")
+        self.pass_review(task)
         self.coordinator.record_worker_message(
             worker["id"], "approval-needed", "ready", payload={"action": "publish"}
         )
@@ -281,6 +282,7 @@ class DiscardTests(HelmTestCase):
             task["id"], [sys.executable, "-c", ""], execution="external"
         )
         self.commit_on_task_branch(task, "to publish")
+        self.pass_review(task)
         self.coordinator.record_worker_message(
             worker["id"], "approval-needed", "ready", payload={"action": "publish"}
         )

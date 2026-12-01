@@ -826,8 +826,14 @@ class LifecycleMixin:
                         self._require_gates_confirmed(
                             data, project_id, consume_for_task_id=task_id
                         )
-                    elif role == "worker" and not read_only and self.caller_role() == "root":
-                        self._consume_gates_if_settled(data, project_id, task_id)
+                    gate_waiver = None
+                    if role == "worker" and not read_only and self.caller_role() == "root":
+                        spent = self._consume_gates_if_settled(data, project_id, task_id)
+                        if not spent and shape == "small":
+                            # The light path: no gate pair and no lead. Kept
+                            # on the record because a re-shape away from
+                            # small voids it; see `_gate_waiver_refusal`.
+                            gate_waiver = {"reason": "shape", "shape": "small", "by": "root", "at": now()}
                     if role in WORKTREELESS_ROLES:
                         # These roles drive or read; they never edit. Handing
                         # one a checkout and a task branch invites it to do
@@ -954,6 +960,7 @@ class LifecycleMixin:
                         #: effort floor, evidence gate; see `SHAPE_POLICY`.
                         "shape": shape,
                         "shape_reason": _safe_text(shape_reason).strip() if shape_reason else "",
+                        "gate_waiver": gate_waiver,
                         # Tasks this one waits on. Helm launches it only once
                         # every one is delivered, because its worktree is cut
                         # from the base branch and cannot build on work that

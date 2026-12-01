@@ -203,7 +203,7 @@ TASK_SHAPES: tuple[str, ...] = ("small", "standard", "critical")
 SHAPE_POLICY: dict[str, dict[str, Any]] = {
     "small": {
         "review_rounds": 1,
-        "review_required": False,
+        "review_required": True,
         "effort": "low",
         "reviewer_effort": "low",
         "evidence_required": False,
@@ -211,7 +211,7 @@ SHAPE_POLICY: dict[str, dict[str, Any]] = {
         "means": (
             "a small, visually obvious, low-blast-radius change: make it, run the "
             "suite, report the result; no evidence captures, no artifact report, "
-            "and at most one review round"
+            "and exactly one independent review round"
         ),
     },
     "standard": {

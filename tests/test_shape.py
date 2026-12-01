@@ -152,6 +152,7 @@ class ShapeTests(HelmTestCase):
         self.assertEqual(self.coordinator.approve_task(task["id"], "ok")["status"], "approved")
         # Small stays small: no evidence asked for even under the strict root.
         little, _ = self._worked(project, "rename a label", shape="small")
+        self.pass_review(little)
         self.assertEqual(self.coordinator.approve_task(little["id"], "ok")["status"], "approved")
 
     def test_the_cli_records_counts_and_warns_on_a_run_that_ran_nothing(self) -> None:
@@ -265,4 +266,11 @@ class ShapeTests(HelmTestCase):
         self.assertIn("shape check: touches auth_tokens.py", text)
         reshaped = self.state.load()["tasks"][task["id"]]
         self.assertEqual(reshaped["shape_history"][-1]["from"], "small")
+        # It skipped its gates as small; standard owes them before approval.
+        with self.assertRaisesRegex(SafetyError, "requirement and solution gates are owed.*helm gate propose"):
+            self.coordinator.approve_task(task["id"], "ok")
+        for gate_type in ("requirement", "solution"):
+            self.coordinator.propose_gate(task["id"], gate_type, f"{gate_type}: a fixture rename")
+            self.coordinator.decide_gate(task["id"], gate_type, confirm=False, skip=True)
+        self.pass_review(task)
         self.assertEqual(self.coordinator.approve_task(task["id"], "ok")["status"], "approved")

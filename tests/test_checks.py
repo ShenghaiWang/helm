@@ -75,6 +75,13 @@ class DeclaredChecksTests(HelmTestCase):
         task, tip, worker = self._worked(coordinator, project, "rename a label", shape="small")
         context = json.loads(Path(worker["context_file"]).read_text(encoding="utf-8"))
         self.assertFalse(context["task"]["checks"][0]["gates_approval"])
+        review = coordinator.create_task(
+            project["id"], "review it", role="reviewer", reviews=task["id"], read_only=True
+        )
+        reviewer = coordinator.prepare_external_worker(
+            review["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        coordinator.record_worker_message(reviewer["id"], "result", "APPROVED -- reads correctly")
         self.assertEqual(coordinator.approve_task(task["id"], "ok")["status"], "approved")
 
     def test_a_bad_declaration_is_refused_at_discovery(self) -> None:
