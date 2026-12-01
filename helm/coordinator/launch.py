@@ -968,6 +968,7 @@ class LaunchMixin:
         if existing and not task.get("rounds"):
             raise HelmError("this task already has a worker assignment")
         workspace = self._verify_workspace_record(data, project, task)
+        self.root_takes_driverless_locked(data, task)
         # A Herdr pane gives the worker a real terminal, so an agent CLI is
         # started in its interactive form there and in its print form on the
         # process fallback, where a full-screen TUI would only emit escape
@@ -1515,6 +1516,7 @@ class LaunchMixin:
                     data, task["project_id"], consume_for_task_id=task_id
                 )
             project = self._project(data, task["project_id"])
+            self.root_takes_driverless_locked(data, task)
             was_read_only = bool(task.get("read_only"))
             rounds = task.setdefault("rounds", [])
             rounds.append({

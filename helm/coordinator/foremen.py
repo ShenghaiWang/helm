@@ -153,6 +153,20 @@ class ForemenMixin:
         fallback = self.foreman_for(project_id or "", data=data)
         return fallback, ("project" if fallback is not None else "none")
 
+    def root_takes_driverless_locked(self, data: dict[str, Any], task: dict[str, Any]) -> None:
+        """The root continuing or launching work nobody drives is the root driving it.
+
+        `driven_by` was stamped only at creation and on a root `worker stop`,
+        so a task whose lead ended any other way kept naming that dead lead,
+        and the root's own continue-and-launch appointed an idle lead beside
+        it -- as did every watchdog pass. Call inside the state lock.
+        """
+        if task.get("role") != "worker" or self.caller_role() != "root":
+            return
+        if self.driver_resolution(task["id"], data=data)[0] is None:
+            task["driven_by"] = "root"
+            task["adopted_by"] = None
+
     def hand_lead_work_to_root(self, lead_worker_id: str) -> list[str]:
         """Record that the root now drives what this lead was driving.
 
@@ -736,4 +750,8 @@ class ForemenMixin:
                 self.raise_delivery_decision_for_project(
                     project_id, data=locked, source="Task lead stood down"
                 )
-            return dict(worker)
+            stood_down = dict(worker)
+        # The work it drove is the root's now, as on a root `worker stop`;
+        # left naming the ended lead, it read as orphaned and got a new lead.
+        self.hand_lead_work_to_root(stood_down["id"])
+        return stood_down

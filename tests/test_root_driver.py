@@ -248,3 +248,57 @@ class RootDriverTests(HelmTestCase):
         self.assertIsNone(lead)
         self.assertEqual(how, "root")
         start.assert_not_called()
+
+    def _lead_with_task(self, name: str):
+        project = self._project(name)
+        lead_task = self.coordinator.create_foreman_task(project["id"])
+        lead = self.coordinator.prepare_external_worker(lead_task["id"], [sys.executable, "-c", ""])
+        with mock.patch.dict("os.environ", {"HELM_WORKER_ID": lead["id"]}):
+            for kind, text in (
+                ("requirement", "goal: a unit; Done means: X; Out of scope: Y"),
+                ("solution", "approach: one; verification: tests"),
+            ):
+                self.coordinator.propose_gate(lead_task["id"], kind, text)
+                with mock.patch.dict("os.environ", {"HELM_WORKER_ID": ""}):
+                    self.coordinator.decide_gate(lead_task["id"], kind, confirm=True, skip=False)
+            task = self.coordinator.create_task(project["id"], "the lead's work")
+        self.coordinator.allocate_task(task["id"])
+        with self.coordinator.store.locked() as data:
+            data["tasks"][task["id"]]["status"] = "completed"
+        return project, lead, task
+
+    def test_the_root_continuing_a_finished_leads_task_drives_it(self) -> None:
+        """A lead that ended without a root `worker stop` left its task naming
+        it, so the root's continue-and-launch appointed an idle lead beside it."""
+        project, lead, task = self._lead_with_task("resumed")
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["status"] = "completed"
+        self.assertEqual(self.coordinator.driver_resolution(task["id"]), (None, "creator"))
+        self.coordinator.continue_task(task["id"], "another round")
+        self.assertEqual(self.coordinator.driver_resolution(task["id"]), (None, "root"))
+        with mock.patch.object(cli, "_start_foreman") as start:
+            cli._ensure_foreman(self.coordinator, project["id"], task_id=task["id"])
+        start.assert_not_called()
+        self.assertFalse(watchdog._driverless(self.coordinator, task["id"], self.coordinator.store.load()))
+
+    def test_the_root_launching_a_driverless_task_drives_it(self) -> None:
+        _, lead, task = self._lead_with_task("relaunched")
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["status"] = "completed"
+            data["tasks"][task["id"]]["status"] = "allocated"
+        self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        self.assertEqual(self.coordinator.driver_resolution(task["id"]), (None, "root"))
+
+    def test_the_root_continuing_a_live_leads_task_leaves_it_the_leads(self) -> None:
+        _, lead, task = self._lead_with_task("stilllead")
+        self.coordinator.continue_task(task["id"], "another round")
+        driver, how = self.coordinator.driver_resolution(task["id"])
+        self.assertEqual((driver["id"], how), (lead["id"], "creator"))
+
+    def test_a_lead_standing_down_hands_its_work_to_the_root(self) -> None:
+        project, lead, task = self._lead_with_task("stooddown")
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["pid"] = None
+        stood = self.coordinator.stand_down_idle_foreman(project["id"])
+        self.assertEqual(stood["id"], lead["id"])
+        self.assertEqual(self.coordinator.driver_resolution(task["id"]), (None, "root"))
