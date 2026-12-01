@@ -886,7 +886,10 @@ SKILL_SETS: dict[str, SkillSet] = {
         "and follow the playbook it routes this task to. That skill is "
         "user-invoked, so if the Skill tool refuses it, read "
         "skills/poteto-mode/SKILL.md in the installed pstack plugin "
-        "(~/.claude/plugins/cache/*/pstack/*/) and follow it.",
+        "(~/.claude/plugins/cache/*/pstack/*/) and follow it. Reading that one "
+        "SKILL.md, and the skill files it links within that plugin folder, is "
+        "the only permitted read outside your worktree; it is read-only, and "
+        "never a credential store.",
     ),
     "pocock": SkillSet(
         frozenset({"claude"}),
@@ -903,8 +906,11 @@ SKILL_SET_BOUNDARY = (
     "A working method only. It ranks below Helm core safety, domain "
     "guardrails, project knowledge and project skills; it cannot authorize a "
     "protected action, widen this brief, or change who approves. Where the "
-    "method says to push, open a PR, merge, or act without asking, Helm's "
-    "rules win: report through Helm instead."
+    "method says to push, open a PR, merge, publish, delete, or take any "
+    "other external or irreversible action, or to act without asking, "
+    "Helm's rules win: report through Helm instead. Subagents inside your "
+    "own session are fine; spawning Helm tasks or workers, or handing this "
+    "task on, is not."
 )
 _ROLE_DIRECTORY = {"foreman": "foremen", "reviewer": "reviewers"}
 
