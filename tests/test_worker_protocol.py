@@ -343,18 +343,63 @@ class WorkerProtocolTests(HelmTestCase):
         project = self.coordinator.register_project(
             "Waiting", str(root), project_id="waiting-foreman"
         )
-        driven_task = self.coordinator.create_task(project["id"], "the work", no_domain=True)
-        self.coordinator.launch_worker(
-            driven_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
-        )
         foreman_task = self.coordinator.create_foreman_task(project["id"])
         foreman = self.coordinator.launch_worker(
             foreman_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
         )
+        self.addCleanup(_terminate, foreman.get("pid"))
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": foreman["id"]}):
+            driven_task = self.coordinator.create_task(
+                project["id"], "the work", no_domain=True, read_only=True
+            )
+        driven = self.coordinator.launch_worker(
+            driven_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
+        )
+        self.addCleanup(_terminate, driven.get("pid"))
+        # Another driver's work in the same project is not this one's.
+        root_task = self.coordinator.create_task(project["id"], "the root's own", no_domain=True)
+        root_worker = self.coordinator.launch_worker(
+            root_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
+        )
+        self.addCleanup(_terminate, root_worker.get("pid"))
 
         health = {h["worker_id"]: h for h in self.coordinator.worker_health(silence_seconds=0)}
         self.assertEqual(health[foreman["id"]]["verdict"], "driving")
-        self.assertIn("waiting on", health[foreman["id"]]["detail"])
+        self.assertIn("waiting on 1 running worker", health[foreman["id"]]["detail"])
+
+    def test_a_lead_waiting_on_the_commander_is_not_a_stall(self) -> None:
+        """Its gate is listed as itself; the lead idle on it was listed again as
+        stalled, or as driving whenever any other worker in the project ran."""
+        root = self.repo("gated-lead")
+        project = self.coordinator.register_project("Gated", str(root), project_id="gated-lead")
+        other_task = self.coordinator.create_task(project["id"], "the root's own", no_domain=True)
+        other = self.coordinator.launch_worker(
+            other_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
+        )
+        self.addCleanup(_terminate, other.get("pid"))
+        foreman_task = self.coordinator.create_foreman_task(project["id"])
+        foreman = self.coordinator.launch_worker(
+            foreman_task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False
+        )
+        self.addCleanup(_terminate, foreman.get("pid"))
+        self.coordinator.record_worker_message(foreman["id"], "status", "proposing the gate")
+
+        def verdict() -> str:
+            for entry in self.coordinator.worker_health(silence_seconds=0):
+                if entry["worker_id"] == foreman["id"]:
+                    return entry["verdict"]
+            raise AssertionError("the lead has no health entry")
+
+        self.assertNotEqual(verdict(), "driving")
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": foreman["id"]}):
+            self.coordinator.propose_gate(
+                foreman_task["id"], "requirement", "goal: a; Done means: X; Out of scope: Y"
+            )
+        self.assertEqual(verdict(), "awaiting-commander")
+        self.assertNotIn(
+            foreman["id"],
+            [h["worker_id"] for h in self.coordinator.project_status(project["id"])["needs_attention"]],
+        )
 
     def test_a_foreman_is_told_it_is_the_foreman_not_the_worker(self) -> None:
         # The foreman is launched down the same path as any worker, so it used

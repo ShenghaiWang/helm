@@ -5216,6 +5216,11 @@ def _cmd_state(ctx: _Context, args: argparse.Namespace) -> int | None:
     return 0
 
 
+#: How long `pending --changes` remembers an item it has announced after the
+#: item was last seen; one that returns within it is not news again.
+PENDING_SEEN_TTL_SECONDS = 30 * 60
+
+
 def _cmd_pending(ctx: _Context, args: argparse.Namespace) -> int | None:
     coordinator = ctx.coordinator
     # Deliberately narrow and deliberately silent. This is meant to run
@@ -5529,18 +5534,34 @@ def _cmd_pending(ctx: _Context, args: argparse.Namespace) -> int | None:
         def _key(text: str) -> str:
             return re.sub(r"\d+s\b", "Ns", text)
 
+        # Remembered by when each was last seen, and forgotten only after
+        # PENDING_SEEN_TTL_SECONDS. Replacing the memory with this pass's
+        # list re-announced every item that flickered out for one pass -- a
+        # lead's stall verdict blinking between stalled and driving read as
+        # new news every time it came back.
         seen_file = coordinator.store.directory / "pending-seen.json"
-        previous: set[str] = set()
-        with contextlib.suppress(OSError, ValueError):
-            previous = set(json.loads(seen_file.read_text()))
-        current = {_key(identity) for _at, _text, identity in ordered}
+        clock = time.time()
+        previous: dict[str, float] = {}
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            loaded = json.loads(seen_file.read_text())
+            # The older format was a bare list of keys.
+            previous = (
+                {str(k): float(v) for k, v in loaded.items()}
+                if isinstance(loaded, dict)
+                else dict.fromkeys(map(str, loaded), clock)
+            )
+        remembered = {
+            key: at for key, at in previous.items()
+            if clock - at < PENDING_SEEN_TTL_SECONDS
+        }
         fresh = [
             text
             for _at, text, identity in ordered
-            if _key(identity) not in previous
+            if _key(identity) not in remembered
         ]
+        remembered.update({_key(identity): clock for _at, _text, identity in ordered})
         with contextlib.suppress(OSError):
-            seen_file.write_text(json.dumps(sorted(current)))
+            seen_file.write_text(json.dumps(remembered, sort_keys=True))
         for line in fresh:
             print(line.strip())
         return 0

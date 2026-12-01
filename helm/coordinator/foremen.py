@@ -709,26 +709,16 @@ class ForemenMixin:
         return None
 
     def lead_awaits_commander(self, data: dict[str, Any], lead_task: dict[str, Any]) -> str:
-        """What this lead is waiting on the root for, or "" when nothing.
+        """What this lead is waiting on the commander for, or "" when nothing.
 
-        A proposed gate not yet decided, a decided pair not yet spent on a
-        task, a routed request it has not answered, or a question of its own
-        nobody has answered: each is the lead correctly idle on a human.
+        A proposed gate not yet decided, or a question or blocker of its own
+        nobody has answered: the lead is correctly idle on a human.
         """
         gates = lead_task.get("gates") or {}
-        decided = 0
         for kind in ("requirement", "solution"):
             gate = gates.get(kind)
-            if not gate:
-                continue
-            if gate.get("confirmed_at") is None and not gate.get("skipped"):
+            if gate and gate.get("confirmed_at") is None and not gate.get("skipped"):
                 return f"its {kind} gate is waiting on your decision"
-            decided += 1
-        if decided == 2 and gates.get("bound_task_id") is None:
-            return "its confirmed gates are not spent on a task yet"
-        pending = self.pending_foreman_requests(str(lead_task.get("project_id") or ""), data=data)
-        if any(entry.get("task_id") == lead_task.get("id") for entry in pending):
-            return "a request routed to it is unanswered"
         sessions = {
             worker_id for worker_id, worker in data.get("workers", {}).items()
             if worker.get("task_id") == lead_task.get("id")
@@ -737,12 +727,30 @@ class ForemenMixin:
         for index, message in enumerate(data.get("messages", [])):
             if message.get("worker_id") not in sessions:
                 continue
-            if message.get("kind") == "question":
+            if message.get("kind") in {"question", "blocker"}:
                 asked_at = index
             elif message.get("kind") == self.ANSWER_MESSAGE_KIND:
                 answered_at = index
         if asked_at > answered_at:
-            return "its question is unanswered"
+            return "its escalation is unanswered"
+        return ""
+
+    def lead_holds_work(self, data: dict[str, Any], lead_task: dict[str, Any]) -> str:
+        """Why this lead must not stand down yet, or "" when it is truly idle.
+
+        What it awaits from the commander, a decided gate pair it has not
+        spent on a task yet, or a request routed to it it has not answered.
+        """
+        waiting = self.lead_awaits_commander(data, lead_task)
+        if waiting:
+            return waiting
+        gates = lead_task.get("gates") or {}
+        decided = all(gates.get(kind) for kind in ("requirement", "solution"))
+        if decided and gates.get("bound_task_id") is None:
+            return "its confirmed gates are not spent on a task yet"
+        pending = self.pending_foreman_requests(str(lead_task.get("project_id") or ""), data=data)
+        if any(entry.get("task_id") == lead_task.get("id") for entry in pending):
+            return "a request routed to it is unanswered"
         return ""
 
     def stand_down_idle_foreman(self, project_id: str) -> dict[str, Any] | None:
@@ -791,7 +799,7 @@ class ForemenMixin:
         candidate = next(
             (
                 worker for worker in leads
-                if not self.lead_awaits_commander(data, data["tasks"][worker["task_id"]])
+                if not self.lead_holds_work(data, data["tasks"][worker["task_id"]])
             ),
             None,
         )

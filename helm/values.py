@@ -870,6 +870,10 @@ HEALTHY_WORKER_VERDICTS = frozenset(
         # one line per lead, forever, about nothing. `runner-stopped` is the
         # neighbouring state that IS a fault and is deliberately not here.
         "between-turns",
+        # A lead idle on the commander's own decision -- an open gate, an
+        # unspent pair, an unanswered request or question. The decision is
+        # listed as itself; the lead waiting on it is not a stall.
+        "awaiting-commander",
     }
 )
 
