@@ -19,7 +19,8 @@ import os
 import sys
 from pathlib import Path
 
-HELM_ROOT = Path(__file__).resolve().parents[2]
+#: The root as reached (a symlinked checkout keeps its link) and as resolved.
+HELM_ROOT = Path(os.path.abspath(__file__)).parents[2]
 GUARDED = ("projects", "state")
 PATH_KEYS = ("file_path", "notebook_path")
 
@@ -31,12 +32,41 @@ REASON = (
 )
 
 
+def case_insensitive(root: str) -> bool:
+    """Whether paths under `root` ignore case; unsure answers True (deny wins)."""
+    if sys.platform in ("darwin", "win32") or os.path.normcase("A") == "a":
+        return True
+    flipped = root.swapcase()
+    if flipped == root:
+        return False
+    try:
+        return os.path.samefile(root, flipped)
+    except OSError:
+        return False
+
+
+def _parts(path: str, fold: bool) -> tuple[str, ...]:
+    parts = Path(path).parts
+    return tuple(part.casefold() for part in parts) if fold else parts
+
+
 def guarded_area(target: str, cwd: str) -> str | None:
-    path = Path(os.path.realpath(os.path.join(cwd, os.path.expanduser(target))))
-    root = Path(os.path.realpath(HELM_ROOT))
-    for area in GUARDED:
-        if path.is_relative_to(root / area):
-            return area
+    """The guarded area `target` lands in, checked lexically and resolved.
+
+    The lexical path catches a projects/<id> that is a symlink to elsewhere;
+    the resolved one catches a link from elsewhere into the root. Either match
+    denies, and on a case-insensitive filesystem the comparison ignores case.
+    """
+    joined = os.path.join(cwd, os.path.expanduser(target))
+    paths = {os.path.normpath(os.path.abspath(joined)), os.path.realpath(joined)}
+    roots = {os.path.normpath(os.path.abspath(HELM_ROOT)), os.path.realpath(HELM_ROOT)}
+    for root in roots:
+        fold = case_insensitive(root)
+        for area in GUARDED:
+            prefix = _parts(os.path.join(root, area), fold)
+            for path in paths:
+                if _parts(path, fold)[: len(prefix)] == prefix:
+                    return area
     return None
 
 

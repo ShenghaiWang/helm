@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from tests.support import REPO_ROOT
 
@@ -93,6 +97,61 @@ class RootEditGuardTests(unittest.TestCase):
         self.assertEqual(len(wired), 1)
         matcher = set(wired[0]["matcher"].split("|"))
         self.assertLessEqual({"Edit", "Write", "NotebookEdit"}, matcher)
+
+
+def load_guard():
+    spec = importlib.util.spec_from_file_location("root_edit_guard_under_test", GUARD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class GuardPathTests(unittest.TestCase):
+    """Case and symlink handling, against a throwaway root."""
+
+    def setUp(self) -> None:
+        self.guard = load_guard()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(os.path.realpath(tmp.name))
+        self.root = base / "root"
+        (self.root / "projects").mkdir(parents=True)
+        (self.root / "state").mkdir()
+        self.elsewhere = base / "elsewhere-repo"
+        self.elsewhere.mkdir()
+        os.symlink(self.elsewhere, self.root / "projects" / "linked")
+        patcher = mock.patch.object(self.guard, "HELM_ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_symlinked_project_is_still_guarded(self) -> None:
+        target = self.root / "projects" / "linked" / "src" / "main.py"
+        self.assertEqual(self.guard.guarded_area(str(target), "/"), "projects")
+        self.assertEqual(self.guard.guarded_area("projects/linked/x.py", str(self.root)), "projects")
+        # The link's destination reached by its own name is outside the root.
+        self.assertIsNone(self.guard.guarded_area(str(self.elsewhere / "x.py"), "/"))
+
+    def test_case_variants_are_denied_where_case_is_ignored(self) -> None:
+        with mock.patch.object(self.guard, "case_insensitive", return_value=True):
+            for target in ("PROJECTS/x/file.txt", "State/s.json", "pRoJeCtS/linked/a"):
+                with self.subTest(target=target):
+                    self.assertIsNotNone(self.guard.guarded_area(target, str(self.root)))
+            self.assertIsNone(self.guard.guarded_area("ProjectsX/a", str(self.root)))
+        with mock.patch.object(self.guard, "case_insensitive", return_value=False):
+            self.assertIsNone(self.guard.guarded_area("PROJECTS/x/file.txt", str(self.root)))
+
+    def test_darwin_counts_as_case_insensitive(self) -> None:
+        with mock.patch.object(self.guard.sys, "platform", "darwin"):
+            self.assertTrue(self.guard.case_insensitive(str(self.root)))
+
+    @unittest.skipUnless(
+        os.path.exists(str(REPO_ROOT).swapcase()), "filesystem is case-sensitive"
+    )
+    def test_hook_denies_case_variants_on_this_filesystem(self) -> None:
+        for target in ("PROJECTS/example/x.txt", "State/s.json"):
+            with self.subTest(target=target):
+                decision = run_guard(edit(str(REPO_ROOT / target)))
+                self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 if __name__ == "__main__":

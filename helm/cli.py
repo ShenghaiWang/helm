@@ -1513,11 +1513,21 @@ class _HelmParser(argparse.ArgumentParser):
 
     Most commands take free text as `--text`; a few took it only positionally.
     Those accept both now, and this is where the two spellings become one.
+    Without `--text` in the arguments the positional stays required (nargs
+    None), so every call shape that parsed before the alias -- options before,
+    between or after the positionals -- parses exactly as it did.
     """
 
+    _text_positional: argparse.Action | None = None
+
     def parse_known_args(self, args=None, namespace=None):
+        positional = self._text_positional
+        if positional is not None:
+            optional = _names_text_option(sys.argv[1:] if args is None else args)
+            positional.nargs = "?" if optional else None
+            positional.required = not optional
         namespace, extras = super().parse_known_args(args, namespace)
-        if hasattr(namespace, "text_option"):
+        if positional is not None:
             option = namespace.text_option
             del namespace.text_option
             if namespace.text is not None and option is not None:
@@ -1529,8 +1539,20 @@ class _HelmParser(argparse.ArgumentParser):
         return namespace, extras
 
 
+def _names_text_option(args: list[str]) -> bool:
+    """True when the arguments spell `--text` (or an abbreviation argparse accepts)."""
+    for arg in args:
+        if arg == "--":
+            return False
+        name = arg.split("=", 1)[0]
+        if len(name) > 2 and name.startswith("--") and "--text".startswith(name):
+            return True
+    return False
+
+
 def _add_text_argument(parser: argparse.ArgumentParser, help: str) -> None:
-    parser.add_argument("text", nargs="?", help=f"{help} (or pass it as --text)")
+    assert isinstance(parser, _HelmParser)
+    parser._text_positional = parser.add_argument("text", help=f"{help} (or pass it as --text)")
     parser.add_argument("--text", dest="text_option", metavar="TEXT", help="the same text, as an option")
 
 
