@@ -1382,6 +1382,17 @@ class ReviewTests(HelmTestCase):
         short = self.coordinator.create_task(project["id"], "a normal brief")
         self.assertIsNone(short["brief_truncated"])
 
+        # Private directory, and shed with the task: cleanup left every spill behind.
+        self.assertEqual(spilled.parent.stat().st_mode & 0o777, 0o700)
+        round_spill = spilled.parent / f"{task['id']}-round-2.md"
+        round_spill.write_text("a later round", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            other = self.coordinator.create_task(project["id"], "z" * 24_000)
+        self.coordinator.cleanup_task(task["id"])
+        self.assertFalse(spilled.exists())
+        self.assertFalse(round_spill.exists())
+        self.assertTrue(Path(other["brief_truncated"]["path"]).exists())
+
     def test_a_review_refuses_an_empty_branch_instead_of_approving_it(self) -> None:
         """An empty target is the one input that makes a review actively harmful.
 
