@@ -16,7 +16,8 @@ from unittest import mock
 from helm.coordinator import protection
 from helm.errors import HelmError, SafetyError
 
-from tests.support import HelmTestCase
+from helm.herdr import HerdrAdapter
+from tests.support import FakeHerdr, HelmTestCase
 
 
 _COMMIT_SCRIPT = """
@@ -96,6 +97,8 @@ class MergeRebaseTests(HelmTestCase):
         self.assertEqual(approval["patch_id"], reviewed_patch)
         self.assertEqual(approval["revision"], self._run_git(root, "rev-parse", "HEAD"))
         self.assertEqual(approval["tree"], self._run_git(root, "rev-parse", "HEAD^{tree}"))
+        self.assertEqual(approval["review_base"], old_base)
+        self.assertEqual(approval["reviewed_fingerprint"]["patch_id"], reviewed_patch)
         audit = [
             message for message in self.coordinator.inspect_task(task["id"])["messages"]
             if message["kind"] == "approval-rebased"
@@ -302,15 +305,17 @@ class MergeRebaseTests(HelmTestCase):
         self._assert_untouched(task, reviewed)
         self.assertFalse((root / "secret.txt").exists())
 
-    def test_an_approval_without_its_base_refuses_rebase(self) -> None:
-        root, task = self._approved("unrecorded", [{"change.txt": "worker\n"}])
-        reviewed = self._tip(task)
-        self._advance_base(root, {"other.txt": "base\n"})
-        with self.coordinator.store.locked() as data:
-            del data["tasks"][task["id"]]["approval"]["base_at_approval"]
-        with self.assertRaisesRegex(SafetyError, r"does not record the base.*--state-changing"):
-            self.coordinator.merge_task(task["id"], rebase=True)
-        self._assert_untouched(task, reviewed)
+    def test_an_approval_without_its_review_record_refuses_rebase(self) -> None:
+        for field in ("review_base", "reviewed_fingerprint"):
+            with self.subTest(field):
+                root, task = self._approved(f"unrecorded-{field.replace('_', '-')}", [{"change.txt": "worker\n"}])
+                reviewed = self._tip(task)
+                self._advance_base(root, {"other.txt": "base\n"})
+                with self.coordinator.store.locked() as data:
+                    del data["tasks"][task["id"]]["approval"][field]
+                with self.assertRaisesRegex(SafetyError, r"does not record the base.*--state-changing"):
+                    self.coordinator.merge_task(task["id"], rebase=True)
+                self._assert_untouched(task, reviewed)
 
     def test_ignored_collisions_fold_case_on_a_case_insensitive_checkout(self) -> None:
         root = self.repo("casefold")
@@ -326,3 +331,71 @@ class MergeRebaseTests(HelmTestCase):
         (root / "render.out").write_text("ignored\n")
         self._run_git(root, "config", "core.ignorecase", "true")
         self.assertEqual(protection._ignored_collisions(root, tip), ["render.out"])
+
+    def test_a_base_rewritten_before_approval_refuses_rather_than_landing_what_review_never_saw(self) -> None:
+        root = self.repo("rewritten-early")
+        (root / "secret.txt").write_text("leaked\n")
+        self._run_git(root, "add", "secret.txt")
+        self._run_git(root, "commit", "-qm", "oops")
+        project = self.coordinator.register_project("rewritten-early", str(root), project_id="rewritten-early")
+        task = self.coordinator.create_task(project["id"], "commit a change")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps([{"change.txt": "worker\n"}])]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        # The reviewer diffed from the cut point, which already held secret.txt,
+        # so the review never showed it; then the base dropped it.
+        self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"rewritten.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+        self.assertFalse((root / "secret.txt").exists())
+
+    def test_the_approval_records_the_base_the_review_diffed_against(self) -> None:
+        root, task = self._approved("review-base", [{"change.txt": "worker\n"}])
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        data = self.coordinator.store.load()
+        record = data["tasks"][task["id"]]
+        self.assertEqual(
+            record["approval"]["review_base"],
+            adapter._review_target(data["projects"][record["project_id"]], record),
+        )
+
+    def test_the_replay_is_checked_against_the_fingerprint_recorded_at_approval(self) -> None:
+        root, task = self._approved("stored-fingerprint", [{"change.txt": "worker\n"}])
+        reviewed = self._tip(task)
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.coordinator.store.locked() as data:
+            data["tasks"][task["id"]]["approval"]["reviewed_fingerprint"]["patch_id"] = "0" * 40
+        with self.assertRaisesRegex(SafetyError, r"no longer carries the patch that was reviewed \(patch_id differ\)"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+
+    def test_an_ignored_file_differing_only_in_case_refuses_the_rebase(self) -> None:
+        root = self.repo("casefold-merge")
+        (root / ".gitignore").write_text("*.out\n")
+        self._run_git(root, "add", ".gitignore")
+        self._run_git(root, "commit", "-qm", "ignore outputs")
+        self._run_git(root, "config", "core.ignorecase", "true")
+        project = self.coordinator.register_project("casefold-merge", str(root), project_id="casefold-merge")
+        task = self.coordinator.create_task(project["id"], "commit a change")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps([{"change.txt": "worker\n"}])]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        output = Path(task["workspace"]) / "render.out"
+        output.write_text("the worker's build output\n")
+        (root / "Render.out").write_text("the base's file\n")
+        self._run_git(root, "add", "-f", "Render.out")
+        self._run_git(root, "commit", "-qm", "track an output")
+        with self.assertRaisesRegex(SafetyError, r"render\.out"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self.assertEqual(output.read_text(), "the worker's build output\n")
+        self._assert_untouched(task, reviewed)

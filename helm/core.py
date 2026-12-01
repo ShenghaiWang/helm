@@ -127,6 +127,7 @@ from .git import (
     _resolve_base_branch,
     _resolve_task_base,
     base_after_merges,
+    resolve_review_base,
 )
 from .discovery import _discovery_settings, _launch_runtime_id, _parse_frontmatter
 from .policy import CORE_SAFETY_RULES

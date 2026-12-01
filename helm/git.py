@@ -78,6 +78,54 @@ def base_after_merges(cwd: Path, task: dict[str, Any], pinned: str) -> str:
     return ""
 
 
+def resolve_review_base(cwd: Path, task: dict[str, Any]) -> str:
+    """The commit a review of `task` diffs against: the one place it is decided.
+
+    The review hands the reviewer `base...branch`, and `helm task approve`
+    records this same answer as the base that review was relative to, so
+    `merge --rebase` can tell the reviewed range apart from everything below
+    it. Two derivations would drift, and the drift is a range nobody read.
+
+    A base branch moves. The author measured against the commit it pointed
+    at when the work started; the reviewer resolves the same name an hour
+    later and gets a different tree. Pinning a commit makes both sides
+    measure the same thing.
+
+    Which commit matters. The merge-base is the right answer only when the
+    task branch was cut from the base branch, and Helm cuts it from the
+    project's HEAD -- which can already carry work nobody has merged. On the
+    first review that actually ran, that difference put a stranger's commit
+    inside the diff. Helm records the commit the worktree was cut from, so
+    prefer it, and fall back to the merge-base only when it is missing or no
+    longer an ancestor of the branch -- after a rebase it is neither, and a
+    base outside the branch's history would diff against nothing coherent.
+    """
+    base = ""
+    pinned = str(task.get("base_revision") or "").strip()
+    if pinned:
+        # The test is ancestry, not existence: a rebase leaves the old base a
+        # resolvable object that is no longer on the branch, and checking only
+        # that it resolved once put 426 commits into one review. Plain
+        # `merge-base` prints exactly `pinned` when it is an ancestor, and
+        # nothing equal to it when git cannot resolve it, so one command
+        # covers both.
+        if _git(cwd, "merge-base", pinned, task["branch"], check=False).strip() == pinned:
+            # ...unless the branch merged its base branch back in; see
+            # `base_after_merges` for why it only ever moves forward.
+            base = base_after_merges(cwd, task, pinned) or pinned
+    if not base:
+        # The recorded remote-tracking ref before the local branch of the same
+        # name: a stale local `main` once sat 423 commits behind and put
+        # 172,000 lines in front of a reviewer judging a four-file change.
+        candidates = [str(task.get("base_upstream") or "").strip(), task["base_branch"]]
+        for candidate in filter(None, candidates):
+            base = _git(cwd, "merge-base", candidate, task["branch"], check=False).strip()
+            if base:
+                break
+    # No shared history to diff against: naming the branch is the honest fallback.
+    return base or task["base_branch"]
+
+
 def _git_root(path: Path) -> Path | None:
     result = _git(path, "rev-parse", "--show-toplevel", check=False)
     if not result:

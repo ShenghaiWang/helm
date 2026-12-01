@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import HelmError, SafetyError
-from ..git import _git, shed_adopted_refs
+from ..git import _git, resolve_review_base, shed_adopted_refs
 from ..paths import _file_digest, canonical, inside
 from ..values import (
     DELIVERED_TASK_STATES,
@@ -2012,12 +2012,17 @@ class ProtectionMixin:
             revision = _git(workspace, "rev-parse", "HEAD")
             branch_tip = _git(workspace, "rev-parse", f"refs/heads/{task['branch']}")
             tree = _git(workspace, "rev-parse", "HEAD^{tree}")
-            # The cut point the reviewer's base..branch diff was relative to.
-            # A round may have rebased the branch since the task was cut, so
-            # this is what `--rebase` replays from, never `base_revision`.
-            base_at_approval = _git(
-                workspace, "merge-base", f"refs/heads/{task['base_branch']}", revision, check=False
-            )
+            # What the reviewer was shown, recorded rather than re-derived
+            # later from refs that can be rewritten: the base its diff was
+            # taken against, by the review's own resolution, and the patch
+            # from there to the approved revision. `--rebase` replays exactly
+            # that range and nothing below it.
+            review_base = _git(workspace, "rev-parse", "--verify", "--quiet",
+                               f"{resolve_review_base(workspace, task)}^{{commit}}", check=False)
+            reviewed_fingerprint = None
+            if review_base and _is_ancestor(workspace, review_base, revision):
+                with contextlib.suppress(HelmError):
+                    reviewed_fingerprint = _patch_fingerprint(workspace, review_base, revision)
             task["approval"] = {
                 "approved_at": now(),
                 "note": _safe_text(note),
@@ -2026,7 +2031,8 @@ class ProtectionMixin:
                 "branch_tip": branch_tip,
                 "revision": revision,
                 "tree": tree,
-                "base_at_approval": base_at_approval,
+                "review_base": review_base,
+                "reviewed_fingerprint": reviewed_fingerprint,
                 # Which authority approved this: a person answering now, or a
                 # standing grant they wrote earlier. Both are recorded; the
                 # binding to revision and tree is identical either way.
@@ -2452,26 +2458,27 @@ class ProtectionMixin:
                 f"round that records that evidence: {next_step}; then helm task evidence and "
                 f"helm task approve {task_id}"
             )
-        # The cut point the reviewed range was approved against, never one
-        # derived from the base as it is now: a base rewritten to drop
-        # commits the task was cut on (a leaked secret, reset away) has an
-        # older merge-base, which would fold those commits into "reviewed"
-        # and replay them back in under this approval.
-        old_base = task["approval"].get("rebased_onto") or task["approval"].get("base_at_approval") or ""
-        if not old_base:
+        # Only the range the reviewer was shown may move: from the base its
+        # diff was taken against (or the base a verified rebase already put it
+        # on) to the approved revision. Nothing about that base is re-derived
+        # from refs, which a force-push rewrites; instead the new base must
+        # still contain all of it. A base rewritten anywhere below that point
+        # -- before approval, after it, or after a round rebased onto it --
+        # dropped something the reviewed range sits on, and replaying would
+        # carry that commit back in under this approval.
+        approval = task["approval"]
+        old_base = approval.get("rebased_onto") or approval.get("review_base") or ""
+        fingerprint = approval.get("reviewed_fingerprint")
+        if not (old_base and fingerprint):
             raise SafetyError(
                 f"refusing --rebase: this approval does not record the base its review was relative "
                 f"to, so the reviewed range cannot be told apart from {base}; {unchanged}. Rebase it "
                 f"in a round and re-approve: {next_step}; then helm task approve {task_id}"
             )
-        if not (
-            old_base
-            and _is_ancestor(workspace, old_base, reviewed)
-            and _git(workspace, "merge-base", base_tip, reviewed) == old_base
-        ):
+        if not (_is_ancestor(workspace, old_base, base_tip) and _is_ancestor(workspace, old_base, reviewed)):
             raise SafetyError(
                 f"refusing --rebase: {base} was rewritten under {branch}, so it no longer contains "
-                f"the cut point {old_base[:10]} the reviewed commits sit on; "
+                f"the base {old_base[:10]} the reviewed commits were reviewed against; "
                 f"{unchanged}. Rebase it in a round and re-approve: {next_step}; "
                 f"then helm task approve {task_id}"
             )
@@ -2480,18 +2487,15 @@ class ProtectionMixin:
                 f"refusing --rebase: {branch} contains merge commits, which a replay would flatten; "
                 f"{unchanged}. Rebase it in a round: {next_step}"
             )
-        reviewed_patch = _patch_fingerprint(workspace, old_base, reviewed)
         new_tip = _replay_onto(workspace, base_tip, old_base, reviewed)
         if new_tip is None:
             raise SafetyError(
                 f"refusing --rebase: replaying {branch} onto {base} ({base_tip[:10]}) conflicts; "
                 f"{unchanged}. Resolve it in a round: {next_step}"
             )
-        replayed_patch = _patch_fingerprint(workspace, base_tip, new_tip)
-        if replayed_patch != reviewed_patch:
-            changed = ", ".join(
-                key for key in reviewed_patch if reviewed_patch[key] != replayed_patch[key]
-            )
+        replayed = _patch_fingerprint(workspace, base_tip, new_tip)
+        if replayed != fingerprint:
+            changed = ", ".join(key for key in fingerprint if fingerprint[key] != replayed.get(key))
             raise SafetyError(
                 f"refusing --rebase: replayed onto {base} ({base_tip[:10]}), {branch} no longer carries "
                 f"the patch that was reviewed ({changed} differ); {unchanged}. Rebase it in a "
@@ -2501,7 +2505,7 @@ class ProtectionMixin:
             "from": reviewed,
             "onto": base_tip,
             "new_tip": new_tip,
-            "fingerprint": reviewed_patch,
+            "fingerprint": replayed,
             "at": now(),
         }
         self.store.save(data)
@@ -2583,7 +2587,7 @@ class ProtectionMixin:
             "tree": _git(workspace, "rev-parse", f"{new_tip}^{{tree}}"),
             "rebased_from": reviewed,
             "rebased_onto": onto,
-            "base_at_approval": onto,
+            "reviewed_fingerprint": fingerprint,
             "patch_id": fingerprint["patch_id"],
             "rebased_at": now(),
         })

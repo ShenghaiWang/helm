@@ -126,16 +126,18 @@ opt-in; without it nothing is rebased.
 
 - The replay runs in a scratch worktree with hooks disabled, so neither the
   task branch nor its worktree moves until the result is verified.
-- Verified means the same commits in the same order: each commit's
-  `git patch-id --stable`, the whole range's patch-id, and the exact range
-  diff with only blob ids and hunk line numbers removed, compared between
-  `base_at_approval..reviewed-tip` and `base..new-tip`. A base that already
-  holds part of the change drops or alters a commit and fails this check.
-- `base_at_approval` is the merge-base of the base branch and the reviewed
-  tip at `helm task approve`: the cut point the reviewer's diff was relative
-  to, even after a round rebased the branch. If the base was rewritten so it
-  no longer sits on that point, or the approval predates the field, `--rebase`
-  refuses rather than replay commits the review never saw.
+- `helm task approve` records what the reviewer was shown: `review_base`,
+  the commit the review diffed against (resolved by the same function the
+  review uses), and `reviewed_fingerprint`, the patch from there to the
+  approved revision. Refs can be rewritten, so `--rebase` re-derives neither.
+- It replays exactly `review_base..reviewed-tip`, and only if the current base
+  still contains `review_base`. A base rewritten anywhere below it, before or
+  after approval, refuses rather than replay a commit the review never saw.
+  An approval that predates these fields refuses too.
+- Verified means the replayed range matches the recorded fingerprint: each
+  commit's `git patch-id --stable`, the whole range's patch-id, and the exact
+  range diff with only blob ids and hunk line numbers removed. A base that
+  already holds part of the change drops or alters a commit and fails this.
 - A conflict, a changed patch, or merge commits in the branch refuse with the
   branch and approval untouched, naming the next step:
   `helm task continue <task-id> --state-changing --brief "rebase onto <base>"`.
@@ -145,8 +147,9 @@ opt-in; without it nothing is rebased.
   with no evidence of its own, and a merge cannot produce it; rebase in a
   round that records it, then re-approve.
 - On success the approval is re-bound to the new revision, branch tip and
-  tree, keeps `approved_revision` (what a person approved) and records
-  `rebased_from`, `rebased_onto` and `patch_id`; an `approval-rebased`
+  tree, keeps `approved_revision` and `review_base` (what a person approved
+  and against what) and records `rebased_from`, `rebased_onto` and `patch_id`;
+  a later `--rebase` replays from `rebased_onto`. An `approval-rebased`
   message lands on the task. The unchanged fast-forward and delivery path
   then runs.
 
