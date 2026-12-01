@@ -606,13 +606,8 @@ class ForemenMixin:
                         f"READ ALL OF THEM at\n  {spill}\nbefore you act.]"
                     )
             lines.append(block)
-        lines.extend([
-            "",
-            "CURRENT STATE OF PLAY (re-read it with `helm project status "
-            f"{project_id}` rather than trusting this snapshot):",
-        ])
-        for entry in status["situation"]:
-            lines.append(f"- {entry['at'][:10]} {entry['text']}")
+        # Ahead of the state of play for the same reason as the requests: a
+        # stalled worker is something to act on, the history is not.
         if status["needs_attention"]:
             lines.append("")
             lines.append("NEEDS ATTENTION NOW:")
@@ -620,6 +615,13 @@ class ForemenMixin:
                 lines.append(
                     f"- {entry['worker_id']} [{entry['verdict']}] {entry['detail']}"
                 )
+        lines.extend([
+            "",
+            "CURRENT STATE OF PLAY (re-read it with `helm project status "
+            f"{project_id}` rather than trusting this snapshot):",
+        ])
+        for entry in status["situation"]:
+            lines.append(f"- {entry['at'][:10]} {entry['text']}")
         if status["unmerged"]:
             lines.append("")
             lines.append("UNMERGED WORK (you may drive it; only the human merges):")
