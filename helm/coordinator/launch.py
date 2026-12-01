@@ -1064,14 +1064,21 @@ class LaunchMixin:
         task["skills"] = context.get("skills", {})
         # How big the assignment was, and which bases it only indexed: the
         # number the context diet is judged by, kept where `helm inspect` and
-        # the ledger can read it.
+        # the ledger can read it. The bytes are the file's own, size field
+        # included, so the loop settles the digits that field adds.
         context["size"] = {
-            "bytes": sum(len(section.get("content") or "") for section in context.get("context_sections", [])),
+            "bytes": 0,
             "indexed": list(context.get("domain", {}).get("indexed") or []),
         }
-        task["context_bytes"] = context["size"]["bytes"]
+        while True:
+            context_text = json.dumps(context, indent=2) + "\n"
+            written = len(context_text.encode("utf-8", errors="replace"))
+            if written == context["size"]["bytes"]:
+                break
+            context["size"]["bytes"] = written
+        task["context_bytes"] = written
         task["context_indexed"] = context["size"]["indexed"]
-        _write_private_text(context_file, json.dumps(context, indent=2) + "\n")
+        _write_private_text(context_file, context_text)
         _write_private_text(log_file, "")
         # An agent CLI is told where its assignment is; a plain external
         # worker command has no prompt slot and is left exactly as configured.
