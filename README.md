@@ -40,6 +40,7 @@ you:   helm gate decide <lead-task> --type requirement --confirm
        ... the solution gate the same way ...
 agent: a worker is launched in its own worktree; a reviewer on another model
        reads the change; you are asked only for the delivery decision
+you:   helm task approve <task>              # approval binds to the reviewed tip
 you:   helm task merge <task>                # or a pull request, or another round
 ```
 
@@ -429,6 +430,7 @@ also runs under an empty home and a bare `PATH`.
 | Read | For |
 | --- | --- |
 | [docs/delegation.md](docs/delegation.md) | the coordinator, `route`, the task lead, the requirement and solution gates, one driver per task |
+| [docs/task-lead.md](docs/task-lead.md) | why the task lead exists, what it owns, how leads are named, how much work runs at once |
 | [docs/worker-protocol.md](docs/worker-protocol.md) | worker messages, the inbox and answers, confirmations, `watch`, `stop` |
 | [docs/worker-lifecycle.md](docs/worker-lifecycle.md) | the state machine that reconciles a worker's messages with what the OS observed |
 | [docs/approvals.md](docs/approvals.md) | the authority boundary, standing grants, a paused task and its release, repair |
@@ -444,7 +446,8 @@ also runs under an empty home and a bare `PATH`.
 | [docs/doctor.md](docs/doctor.md) | every `helm doctor` check and its JSON |
 | [docs/cli.md](docs/cli.md) | installing, the preflight, the tests, automation overrides, reporting surfaces |
 
-The safety invariants live in code: [`helm/core.py`](helm/core.py) for
+The safety invariants live in code: [`helm/policy.py`](helm/policy.py) for
+the safety rules every agent inherits; [`helm/core.py`](helm/core.py) for
 isolation, root and state validation, the process fallback, context
 boundaries and approval immutability; [`helm/herdr.py`](helm/herdr.py) for
 Herdr ownership.

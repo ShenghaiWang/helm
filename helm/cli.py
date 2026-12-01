@@ -1508,8 +1508,34 @@ def _task_brief(brief: str | None) -> str:
 _BUILTIN_AGENT_NAMES = ", ".join(runtime.id for runtime in runtimes.BUILTIN_RUNTIMES)
 
 
+class _HelmParser(argparse.ArgumentParser):
+    """Folds a `--text` alias into its command's positional text.
+
+    Most commands take free text as `--text`; a few took it only positionally.
+    Those accept both now, and this is where the two spellings become one.
+    """
+
+    def parse_known_args(self, args=None, namespace=None):
+        namespace, extras = super().parse_known_args(args, namespace)
+        if hasattr(namespace, "text_option"):
+            option = namespace.text_option
+            del namespace.text_option
+            if namespace.text is not None and option is not None:
+                self.error("give the text once: positionally or with --text, not both")
+            if namespace.text is None:
+                namespace.text = option
+            if namespace.text is None:
+                self.error("the text is required, positionally or with --text")
+        return namespace, extras
+
+
+def _add_text_argument(parser: argparse.ArgumentParser, help: str) -> None:
+    parser.add_argument("text", nargs="?", help=f"{help} (or pass it as --text)")
+    parser.add_argument("--text", dest="text_option", metavar="TEXT", help="the same text, as an option")
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _HelmParser(
         prog="helm",
         description="Thin local-first coordinator for isolated project workers",
     )
@@ -1519,7 +1545,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="helm_root",
         help="Helm root containing projects/ and state/ (or use HELM_ROOT)",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
     init = commands.add_parser("init", help="create a Helm root layout")
     init.add_argument("init_root", nargs="?", default=".", help="Helm root (default: current directory)")
@@ -1595,7 +1621,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     task = commands.add_parser("task", help="create, inspect, and deliver tasks")
     task_commands = task.add_subparsers(dest="task_command", required=True)
-    create = task_commands.add_parser("create")
+    create = task_commands.add_parser(
+        "create",
+        help="record one task for a project (its worktree comes with allocate or launch); "
+        "a state-changing task needs the requirement and solution gates decided first",
+    )
     create.add_argument("--project", required=True, dest="project_id")
     create.add_argument(
         "--new", action="store_true",
@@ -1659,10 +1689,16 @@ def _build_parser() -> argparse.ArgumentParser:
     amend.add_argument("--text", required=True, help="what the contract now also covers")
     amend.add_argument("--confirm", action="store_true",
         help="required: this is the commander's own scope decision")
-    for name in ("allocate", "inspect", "approve"):
-        task_commands.add_parser(name).add_argument("task_id")
+    for name, help_text in (
+        ("allocate", "create the task's worktree and branch now, before any worker launches"),
+        ("inspect", "show a task's full record, including an archived one"),
+        ("approve", "commander: approve a task branch's reviewed tip and tree; "
+                    "`task merge` requires it and any later change voids it"),
+    ):
+        task_commands.add_parser(name, help=help_text).add_argument("task_id")
     merge_cmd = task_commands.add_parser(
-        "merge", help="commander: fast-forward an approved task branch into its base"
+        "merge", help="commander: fast-forward an approved task branch into its base; "
+        "run `task approve` first"
     )
     merge_cmd.add_argument("task_id")
     merge_cmd.add_argument(
@@ -1825,7 +1861,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     worker = commands.add_parser("worker", help="launch and receive worker messages")
     worker_commands = worker.add_subparsers(dest="worker_command", required=True)
-    launch = worker_commands.add_parser("launch")
+    launch = worker_commands.add_parser(
+        "launch", help="start a worker on an existing task in its task worktree"
+    )
     launch.add_argument("task_id")
     launch.add_argument("--command", dest="worker_command_text", help="worker command, parsed without a shell")
     launch.add_argument("--domain", help="explicit domain override before launch")
@@ -1862,8 +1900,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="force a new worker even if the author session is still live "
         "(use on a scope change, where accumulated context misleads)",
     )
-    for name in ("poll", "wait"):
-        worker_commands.add_parser(name).add_argument("worker_id")
+    for name, help_text in (
+        ("poll", "read a worker's new output and messages once, and print its status"),
+        ("wait", "block until a worker's assignment reaches a terminal state"),
+    ):
+        worker_commands.add_parser(name, help=help_text).add_argument("worker_id")
     report = worker_commands.add_parser("message", aliases=["report"])
     report.add_argument("worker_id")
     report.add_argument("--type", required=True, choices=(
@@ -2430,10 +2471,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hand a request to one project's task lead and return immediately",
     )
     route.add_argument("project_id")
-    route.add_argument("text", help="the request text for that project's task lead")
+    _add_text_argument(route, "the request text for that project's task lead")
     route.add_argument("--agent",
         help="agent runtime or configured profile for a task lead route appoints "
-        "(built in: claude, codex, pi, opencode); ignored if the project already has one")
+        f"(built in: {_BUILTIN_AGENT_NAMES}); ignored if the project already has one")
     route.add_argument("--model",
         help="model for a task lead route appoints; overrides the project pin and HELM_MODEL; "
         "ignored if the project already has one")
@@ -2498,13 +2539,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "note", help="record one line of context Helm cannot derive"
     )
     note_cmd.add_argument("project_id")
-    note_cmd.add_argument("text")
+    _add_text_argument(note_cmd, "the line of context")
     note_cmd.add_argument("--supersedes", default="")
     action_cmd = project_commands.add_parser(
         "action", help="record one commander-visible follow-up or decision item"
     )
     action_cmd.add_argument("project_id")
-    action_cmd.add_argument("text")
+    _add_text_argument(action_cmd, "the follow-up or decision item")
     action_cmd.add_argument("--source", default="helm")
     action_cmd.add_argument("--task", dest="task_id")
     resolve_cmd = project_commands.add_parser(
