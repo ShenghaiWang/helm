@@ -19,7 +19,7 @@ from typing import Any
 
 from . import watchdog as watchdog_module
 from .watchdog import DEFAULT_INTERVAL as WATCHDOG_DEFAULT_INTERVAL
-from .values import GRANTABLE_ACTIONS, TASK_SHAPES
+from .values import GRANTABLE_ACTIONS, NO_SKILL_SET, SKILL_SETS, TASK_SHAPES
 from .coordinator.tidy import STALE_FOLLOW_UP_DAYS
 from .learned import bound_learned_knowledge
 from .naming import task_name, ticket_of
@@ -1367,6 +1367,9 @@ def _print_inspect(report: dict[str, Any]) -> None:
         check = task.get("shape_check") or {}
         for finding in check.get("findings") or []:
             print(f"    shape check: {finding}")
+    if task.get("skill_set"):
+        method = task.get("working_method") or {}
+        print(f"  skill set: {task['skill_set']}" + (f" -- {method['note']}" if method.get("note") else ""))
     print(f"  policy: {task['delivery_policy']}")
     if task.get("blocked_by"):
         print(f"  blocked by: {', '.join(task['blocked_by'])} (launches once every one is delivered)")
@@ -1513,6 +1516,10 @@ def _task_brief(brief: str | None) -> str:
 #: the first time a runtime is added, and this one had -- it still said four
 #: when six shipped.
 _BUILTIN_AGENT_NAMES = ", ".join(runtime.id for runtime in runtimes.BUILTIN_RUNTIMES)
+_SKILL_SET_HELP = (
+    f"engineering skill set the worker works by ({', '.join([*SKILL_SETS, NO_SKILL_SET])}); "
+    "only one this root enables in skills.sets, and omitted on a runtime that cannot load it"
+)
 
 
 class _HelmParser(argparse.ArgumentParser):
@@ -1687,6 +1694,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="reasoning effort for this task; overrides the project pin and "
         "HELM_EFFORT. A runtime that cannot express it refuses rather than "
         "dropping it")
+    create.add_argument("--skill-set", help=_SKILL_SET_HELP)
     create.add_argument(
         "--blocked-by", action="append", default=[], metavar="TASK_ID",
         help="a task of the same project this one waits on; repeatable. Helm launches it only once every blocker is delivered",
@@ -1793,6 +1801,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="this round may edit and commit; gated by the requirement/solution "
         "decisions the same as a fresh worker task",
     )
+    continue_cmd.add_argument("--skill-set", help=_SKILL_SET_HELP + "; silence keeps the task's")
     cleanup_cmd = task_commands.add_parser(
         "cleanup", help="remove a settled task's worktree and its own branch"
     )
@@ -4201,6 +4210,7 @@ def _cmd_task(ctx: _Context, args: argparse.Namespace) -> int | None:
             base=args.base,
             new=args.new,
             adopt_dirty_base=args.adopt_dirty_base,
+            skill_set=args.skill_set,
         )
         _relabel_leads_named_by(coordinator, task)
         print(f"Created task {task['id']} [{task['status']}] project={task['project_id']} policy={task['delivery_policy']}")
@@ -4439,7 +4449,7 @@ def _cmd_task(ctx: _Context, args: argparse.Namespace) -> int | None:
         _release_finished_space(coordinator, task)
     elif args.task_command == "continue":
         task = coordinator.continue_task(
-            args.task_id, args.brief, read_only=args.read_only
+            args.task_id, args.brief, read_only=args.read_only, skill_set=args.skill_set
         )
         print(
             f"Task {task['id']} reopened for round {len(task.get('rounds', [])) + 1} "

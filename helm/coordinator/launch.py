@@ -36,6 +36,8 @@ from ..naming import ticket_of, title_of
 from ..policy import core_safety_rules
 from ..learned import always_in_full, bound_learned_knowledge, domain_index
 from ..values import (
+    SKILL_SET_BOUNDARY,
+    SKILL_SETS,
     CONTEXT_BASE_KNOWLEDGE_BUDGET_BYTES,
     FINAL_TASK_STATES,
     REVIEW_DOMAINS,
@@ -298,6 +300,16 @@ class LaunchMixin:
                     exists=bool(skills["selected"]),
                 )
             )
+        working_method = self._working_method(task.get("skill_set"), runtime)
+        if working_method["applied"]:
+            sections.append(
+                self._knowledge_section(
+                    "working-method",
+                    "helm://task-skill-set",
+                    f"WORKING METHOD: {SKILL_SETS[working_method['id']].method}",
+                    boundary=SKILL_SET_BOUNDARY,
+                )
+            )
         # Model selection evidence rides in the same document the dispatcher
         # and the worker share. It is bounded: with no `model.free` preference
         # it carries the preference state and the rules only; with `prefer` it
@@ -400,16 +412,18 @@ class LaunchMixin:
             # 2: the guidance text lives only in `context_sections`; version 1
             # also copied it into top-level fields, a third of every file.
             "schema_version": 2,
-            "precedence": (
-                ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task", "read-only"]
-                if task.get("read_only")
-                else ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task"]
-            ),
+            "precedence": [
+                "core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills",
+                *(["working-method"] if working_method["applied"] else []),
+                "task",
+                *(["read-only"] if task.get("read_only") else []),
+            ],
             "domain": domain_payload,
             # Base-first composition order, so a worker can see exactly which
             # shared packs it inherited and in what order.
             "domain_chain": domain_chain,
             "skills": self._skill_record(skills),
+            "working_method": working_method,
             "context_sections": sections,
             "project": {
                 "id": project["id"],
@@ -1062,6 +1076,7 @@ class LaunchMixin:
         # could not be read -- survives in `helm inspect` rather than only in a
         # private context file nobody reads afterwards. Paths and reasons only.
         task["skills"] = context.get("skills", {})
+        task["working_method"] = context.get("working_method")
         # How big the assignment was, and which bases it only indexed: the
         # number the context diet is judged by, kept where `helm inspect` and
         # the ledger can read it. The bytes are the file's own, size field
@@ -1442,6 +1457,7 @@ class LaunchMixin:
         read_only: bool = False,
         reuse_worker: str | None = None,
         effort: str | None = None,
+        skill_set: str | None = None,
     ) -> dict[str, Any]:
         """Reopen a finished task for another round in the same worktree.
 
@@ -1472,6 +1488,7 @@ class LaunchMixin:
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("a round needs its own brief")
+        skill_set = self._validated_skill_set(skill_set)
         with self.store.locked() as data:
             task = self._task(data, task_id)
             if task.get("role") == "reviewer":
@@ -1560,6 +1577,8 @@ class LaunchMixin:
             # whatever the task already carried.
             if effort:
                 task["effort"] = _validate_effort(effort, "round")
+            if skill_set:
+                task["skill_set"] = skill_set
             if not read_only:
                 task["was_state_changing"] = True
             if task.get("approval") is not None:

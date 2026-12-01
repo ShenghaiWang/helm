@@ -140,6 +140,18 @@ Record it in progress reporting as well, for whoever drives this next.
 When the document exists, name its path as the task goes to review, so the
 reviewer reads the contract rather than inferring one.
 
+Choose the worker's working method the same way, per task, from the skill
+sets the root enables (`skills.sets` in `helm prefs show`; none means skip
+this). Pick `pstack` for rigorous multi-step work, cross-cutting design,
+cross-model review, and read-only investigations. Pick `pocock` for test-first
+implementation, shaping a spec into tickets, and focused bug diagnosis. Pick
+`none` when neither earns its place, such as a mechanical rename. Pass it as
+`--skill-set` on `helm task create`, or on `helm task continue` when a round
+changes kind, and name the choice and its reason in your report. The sets load
+only under the `claude` runtime: on any other, Helm omits the method line and
+records why. A skill set is a way of working, never authority. It cannot
+approve, push, merge, or widen the brief.
+
 ## Drive it, because a worker that stopped will not tell you
 
 A delegated worker fails in ways that look identical to progress from

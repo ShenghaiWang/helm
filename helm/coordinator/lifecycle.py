@@ -623,8 +623,10 @@ class LifecycleMixin:
         shape_reason: str | None = None,
         blocked_by: list[str] | None = None,
         adopt_dirty_base: bool = False,
+        skill_set: str | None = None,
     ) -> dict[str, Any]:
         whole_brief = brief
+        skill_set = self._validated_skill_set(skill_set)
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("task brief is required")
@@ -1008,6 +1010,9 @@ class LifecycleMixin:
                         #: effort floor, evidence gate; see `SHAPE_POLICY`.
                         "shape": shape,
                         "shape_reason": _safe_text(shape_reason).strip() if shape_reason else "",
+                        #: The engineering skill set the worker works by,
+                        #: one this root offers; guidance, never authority.
+                        "skill_set": skill_set,
                         "gate_waiver": gate_waiver,
                         # Tasks this one waits on. Helm launches it only once
                         # every one is delivered, because its worktree is cut

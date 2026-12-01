@@ -176,6 +176,7 @@ class PreferenceSchemaTests(HelmTestCase):
                 "cleanup.after_merge",
                 "execution.turns",
                 "evidence.standard",
+                "skills.sets",
                 "effort.default",
                 "effort.runtimes.<runtime>",
             },

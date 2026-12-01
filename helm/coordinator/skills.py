@@ -30,7 +30,9 @@ from ..values import (
     DELIVERY_POLICIES,
     FOREMAN_DOMAIN,
     GATE_TYPES,
+    NO_SKILL_SET,
     RUNTIME_DEFAULT_MODEL,
+    SKILL_SETS,
     PORTABLE_SKILL_ROOT,
     RUNTIME_SKILL_ROOTS,
     SKILL_CONTENT_LIMIT,
@@ -384,6 +386,55 @@ class SkillsMixin:
             "problems": selection.get("problems", []),
             "truncated": selection.get("truncated", []),
         }
+
+    def _validated_skill_set(self, name: str | None) -> str | None:
+        """A task's skill set, refused unless this root offers it."""
+        if name is None:
+            return None
+        name = str(name).strip()
+        if name == NO_SKILL_SET:
+            return name
+        if name not in SKILL_SETS:
+            raise HelmError(
+                f"unknown skill set {name!r}; known: "
+                + ", ".join([*SKILL_SETS, NO_SKILL_SET])
+            )
+        offered = self.preferences().skill_sets
+        if name not in offered:
+            raise HelmError(
+                f"skill set {name!r} is not enabled on this root"
+                + (f" (enabled: {', '.join(sorted(offered))})" if offered else "")
+                + f"; the commander enables it with: helm prefs set "
+                f"{prefs.KEY_SKILL_SETS} {' '.join(sorted({*offered, name}))}"
+            )
+        return name
+
+    def _working_method(self, skill_set: str | None, runtime: str) -> dict[str, Any]:
+        """Whether a task's skill set reaches this runtime, and why not.
+
+        The sets are plugins of one agent CLI. On any other runtime the
+        method line would name skills the worker cannot load, so it is
+        omitted and the omission is recorded rather than passed off as applied.
+        """
+        if not skill_set or skill_set == NO_SKILL_SET:
+            return {"id": skill_set, "applied": False, "note": "no skill set chosen"}
+        if skill_set not in SKILL_SETS or skill_set not in self.preferences().skill_sets:
+            return {
+                "id": skill_set,
+                "applied": False,
+                "note": f"skill set {skill_set} is no longer enabled on this root; omitted",
+            }
+        supported = SKILL_SETS[skill_set].runtimes
+        if runtime not in supported:
+            return {
+                "id": skill_set,
+                "applied": False,
+                "note": (
+                    f"skill set {skill_set} is unavailable on runtime "
+                    f"{runtime or 'unknown'} (needs {', '.join(sorted(supported))}); omitted"
+                ),
+            }
+        return {"id": skill_set, "applied": True, "note": f"working method: {skill_set}"}
 
     #: Moved to `helm.discovery`; aliased so every existing call site is unchanged.
     _discovery_settings = staticmethod(_discovery_settings)

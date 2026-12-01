@@ -496,7 +496,9 @@ THE LOOP YOU OWN
   a written spec (the rubric is in `spec-driven-development`). The call is
   yours: nobody approves it, no task waits on it, and Helm has no spec state of
   its own. Put the verdict into the task brief -- your project record is not
-  in a worker's context.
+  in a worker's context. If this root enables skill sets (`skills.sets` in
+  `helm prefs show`), choose one per task by fit with `--skill-set`, and name
+  your choice in your report.
 - Answer. Decide a worker's questions and routine confirmations from the task
   goal and this project's files, and nudge a silent one: `helm watch`, then
   `helm worker answer <worker-id> --text "..."`.
@@ -862,6 +864,48 @@ _SKILL_STOPWORDS = frozenset({
     "add", "fix", "update", "make", "run", "new", "from", "into", "by", "at",
     "helm", "task", "work", "project", "change", "changes", "file", "files",
 })
+
+
+class SkillSet:
+    """A published engineering skill set a task may name as its working method.
+
+    Product metadata, like the runtime registry: it says what a set is and
+    which runtimes can load it. Whether a root offers it is that root's own
+    `skills.sets` preference, which ships empty.
+    """
+
+    def __init__(self, runtimes: frozenset[str], method: str) -> None:
+        self.runtimes = runtimes
+        self.method = method
+
+
+SKILL_SETS: dict[str, SkillSet] = {
+    "pstack": SkillSet(
+        frozenset({"claude"}),
+        "Work by the pstack method: start with the /pstack:poteto-mode skill "
+        "and follow the playbook it routes this task to. That skill is "
+        "user-invoked, so if the Skill tool refuses it, read "
+        "skills/poteto-mode/SKILL.md in the installed pstack plugin "
+        "(~/.claude/plugins/cache/*/pstack/*/) and follow it.",
+    ),
+    "pocock": SkillSet(
+        frozenset({"claude"}),
+        "Work with the mattpocock-skills plugin: invoke the skills that fit "
+        "this task, such as /mattpocock-skills:tdd for test-first "
+        "implementation, /mattpocock-skills:diagnosing-bugs for a defect, "
+        "/mattpocock-skills:to-spec or /mattpocock-skills:to-tickets to shape "
+        "the work, and /mattpocock-skills:code-review before you report.",
+    ),
+}
+#: A lead's explicit "no skill set for this task", distinct from not choosing.
+NO_SKILL_SET = "none"
+SKILL_SET_BOUNDARY = (
+    "A working method only. It ranks below Helm core safety, domain "
+    "guardrails, project knowledge and project skills; it cannot authorize a "
+    "protected action, widen this brief, or change who approves. Where the "
+    "method says to push, open a PR, merge, or act without asking, Helm's "
+    "rules win: report through Helm instead."
+)
 _ROLE_DIRECTORY = {"foreman": "foremen", "reviewer": "reviewers"}
 
 # What a task is for. A "worker" task produces a change on a branch; a

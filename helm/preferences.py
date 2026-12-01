@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import runtimes
+from .values import SKILL_SETS
 
 #: The file, always directly at the Helm root. `HELM_PREFERENCES_FILE` points
 #: somewhere else, which is what the test suite uses; it is not a way for a
@@ -86,6 +87,7 @@ KEY_CLEANUP_AFTER_MERGE = "cleanup.after_merge"
 KEY_EXECUTION_TURNS = "execution.turns"
 KEY_EVIDENCE_STANDARD = "evidence.standard"
 KEY_MODEL_PRICES = "model.prices"
+KEY_SKILL_SETS = "skills.sets"
 
 #: What `execution.turns` understands. "on" runs every worker this root
 #: starts as a series of non-interactive turns that share one agent session
@@ -175,6 +177,11 @@ SUPPORTED_KEYS: dict[str, tuple[bool, str]] = {
         "whether a standard-shaped task is approved only on a recorded, counted "
         "suite run like a critical one (values: record, require); default record "
         "keeps the gate for critical and records counts for the rest",
+    ),
+    KEY_SKILL_SETS: (
+        True,
+        "engineering skill sets a task lead may name per task with --skill-set "
+        "(known: " + ", ".join(SKILL_SETS) + "); default none offered",
     ),
     KEY_MODEL_FREE: (
         False,
@@ -322,6 +329,9 @@ class Preferences:
     #: run, as a critical one; "record" (the default) leaves that gate to
     #: critical and only insists that recorded evidence says what ran.
     evidence_standard: str | None = None
+    #: The skill sets a task may name on this root. Empty is the shipped
+    #: default: a generic Helm offers no working method at all.
+    skill_sets: frozenset[str] = frozenset()
 
     def constraint_for(self, model: str | None) -> tuple[str, frozenset[str]] | None:
         """The family restriction that applies to a model, if any is enabled.
@@ -370,6 +380,8 @@ class Preferences:
             document["execution"] = {"turns": self.execution_turns}
         if self.evidence_standard:
             document["evidence"] = {"standard": self.evidence_standard}
+        if self.skill_sets:
+            document["skills"] = {"sets": sorted(self.skill_sets)}
         if model:
             document["model"] = model
         if self.review_agent:
@@ -437,6 +449,8 @@ class Preferences:
             rows.append((KEY_EXECUTION_TURNS, self.execution_turns))
         if self.evidence_standard:
             rows.append((KEY_EVIDENCE_STANDARD, self.evidence_standard))
+        if self.skill_sets:
+            rows.append((KEY_SKILL_SETS, ", ".join(sorted(self.skill_sets))))
         if self.review_agent:
             rows.append((KEY_REVIEW_AGENT, self.review_agent))
         if self.default_effort:
@@ -508,8 +522,22 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
             f"understands {', '.join(str(item) for item in SUPPORTED_VERSIONS)}"
         )
     _reject_unknown(
-        document, {"version", "agent", "model", "effort", "execution", "review", "cleanup", "evidence"}, "", where
+        document,
+        {"version", "agent", "model", "effort", "execution", "review", "cleanup", "evidence", "skills"},
+        "",
+        where,
     )
+
+    skills = _object(document.get("skills"), "skills", where)
+    _reject_unknown(skills, {"sets"}, "skills", where)
+    listed_sets = _list(skills.get("sets"), KEY_SKILL_SETS, where)
+    unknown_sets = [item for item in listed_sets if not isinstance(item, str) or item not in SKILL_SETS]
+    if unknown_sets:
+        raise PreferencesError(
+            f"unknown skill set {', '.join(map(repr, unknown_sets))} in "
+            f"{KEY_SKILL_SETS}{where}; known: " + ", ".join(SKILL_SETS)
+        )
+    skill_sets = frozenset(listed_sets)
 
     agent = _object(document.get("agent"), "agent", where)
     _reject_unknown(agent, {"default", "exclude"}, "agent", where)
@@ -640,6 +668,7 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
         cleanup_after_merge=cleanup_after_merge,
         execution_turns=execution_turns,
         evidence_standard=evidence_standard,
+        skill_sets=skill_sets,
         default_effort=default_effort,
         effort_runtimes=effort_runtimes,
     )
@@ -970,6 +999,11 @@ def apply(current: Preferences, key: str, values: Iterable[str] | None) -> Prefe
             evidence_section.pop("standard", None)
         else:
             evidence_section["standard"] = listed[0]
+    elif key == KEY_SKILL_SETS:
+        if listed is None:
+            document.pop("skills", None)
+        else:
+            document["skills"] = {"sets": sorted(set(listed))}
     elif key == KEY_REVIEW_AGENT:
         if listed is None:
             review_section.pop("agent", None)

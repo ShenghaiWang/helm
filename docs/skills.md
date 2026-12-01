@@ -57,6 +57,46 @@ The composed precedence is therefore: core safety, domain knowledge, domain
 guardrails, project knowledge, **skills**, task. Skills sit below everything
 that can constrain them and above nothing.
 
+## Skill sets: a per-task working method
+
+Project skills say how *this repository* does a kind of work. A **skill set**
+is a published, general-purpose engineering method a worker can follow on any
+project, such as an agent plugin of workflow skills. Helm knows two, in
+`SKILL_SETS` in `helm/values.py`:
+
+| Set | Entry point | Loads under |
+| --- | --- | --- |
+| `pstack` | the `/pstack:poteto-mode` skill and the playbook it routes to | `claude` |
+| `pocock` | the `mattpocock-skills` plugin's skills that fit, such as `tdd`, `diagnosing-bugs`, `to-spec`, `to-tickets`, `code-review` | `claude` |
+
+**A root opts in.** Helm offers none by default. The commander enables the
+sets this root may use, for example both:
+
+```
+helm prefs set skills.sets pstack pocock
+```
+
+**The task lead chooses per task**, by fit, with `--skill-set
+pstack|pocock|none` on `helm task create` (or `helm task continue`). An
+unknown name is refused, and so is a set the root has not enabled. The
+error names the `helm prefs set` command that would enable it. `none` records
+an explicit "no method" and needs no enabling. The choice is on the task and
+in `helm inspect`.
+
+**Composition.** On a runtime that can load the set, the context document
+gets a `working-method` section after project skills and before the task. It
+is one `WORKING METHOD:` line naming the entry point. On any other runtime the
+section is omitted, and the task's `working_method` record says the set was
+unavailable on that runtime. A set the root disabled after the task was
+created is omitted the same way, with that reason recorded.
+
+**Authority.** A skill set is guidance, like a project skill, and ranks below
+it. It cannot authorize a protected action, widen the brief, or change who
+approves. Where a set's own instructions say to push, open a PR, merge, or act
+without asking, Helm's rules win and the worker reports through Helm instead.
+Helm installs neither plugin. A root that enables a set is saying it is
+installed for the runtime its workers use.
+
 ## Non-goals
 
 - Helm does not install, enable, scaffold, or write skills. It reads them.
