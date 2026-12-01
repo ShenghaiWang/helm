@@ -1720,11 +1720,14 @@ class HerdrAdapter:
         poll: float = 5.0,
         output_mark: int | None = None,
         brief: str = "",
+        watch_session: bool = False,
     ) -> dict[str, Any] | None:
         # The offset is captured by the caller BEFORE it launches or answers,
         # so a worker that reports instantly is not missed and a stale verdict
         # from an earlier round is never mistaken for this round's answer.
         deadline = time.monotonic() + timeout
+        quota_seen = set(self._quota_failures(worker_id)) if watch_session else set()
+        log_size = self._output_mark(worker_id) if watch_session else 0
         while time.monotonic() < deadline:
             message = self._terminal_message(worker_id, after)
             if message is not None:
@@ -1739,8 +1742,38 @@ class HerdrAdapter:
                 if recovered is not None:
                     recovered["recovered"] = True
                     return recovered
+            if watch_session:
+                # A reviewer whose session ended, or whose provider refused it
+                # further requests, never reports; waiting out the timeout
+                # stalled the loop for thirty minutes saying nothing. Returned
+                # as a failure, which the loop reads as review-unavailable and
+                # retries on another runtime.
+                worker = self.coordinator.store.load().get("workers", {}).get(worker_id) or {}
+                if worker.get("status") not in (None, "running"):
+                    return self._terminal_message(worker_id, after) or {
+                        "kind": "failure",
+                        "text": f"Worker {worker_id} ended ({worker.get('status')}) "
+                        "without reporting a verdict",
+                    }
+                # Fresh, and followed by silence: a reviewer quoting these
+                # words from the code it reads keeps writing output.
+                previous_size, log_size = log_size, self._output_mark(worker_id)
+                fresh = [x for x in self._quota_failures(worker_id) if x not in quota_seen]
+                if fresh and log_size == previous_size:
+                    return {
+                        "kind": "failure",
+                        "text": f"Worker {worker_id} was refused by its provider: {fresh[0]}",
+                    }
             time.sleep(poll)
         return None
+
+    def _quota_failures(self, worker_id: str) -> list[str]:
+        """The quota refusals visible in a worker's output."""
+        signatures = self.coordinator._QUOTA_SIGNATURES
+        return [
+            excerpt for excerpt in self.coordinator.worker_failures(worker_id)
+            if any(re.search(signature, excerpt, re.IGNORECASE) for signature in signatures)
+        ]
 
     # A verdict the reviewer typed itself, at the start of its own line. The
     # brief that asks for one names BOTH words in a single sentence and ends
@@ -2161,6 +2194,7 @@ class HerdrAdapter:
                 # The reviewer's own brief, so an echo of it in the pane is
                 # never recovered as the answer to it.
                 brief=review_task["brief"],
+                watch_session=True,
             )
             source = "protocol"
             if outcome is not None and outcome.get("recovered"):
