@@ -1,0 +1,200 @@
+"""`helm task merge --rebase`: a moved base no longer costs a hand-run rebase round.
+
+The approval is bound to an exact revision. A rebase makes a new one, so the
+approval may follow it only when the replayed commits carry the patch that
+was reviewed, and a crash part-way must never leave a state merge accepts.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from unittest import mock
+
+from helm.coordinator import protection
+from helm.errors import HelmError, SafetyError
+
+from tests.support import HelmTestCase
+
+
+_COMMIT_SCRIPT = """
+import json, subprocess, sys
+from pathlib import Path
+for files in json.loads(sys.argv[1]):
+    for name, text in files.items():
+        Path(name).write_text(text)
+        subprocess.run(['git', 'add', name], check=True)
+    subprocess.run(['git', 'commit', '-qm', 'worker: ' + ', '.join(files)], check=True)
+"""
+
+
+class MergeRebaseTests(HelmTestCase):
+    def _approved(self, name: str, commits: list[dict[str, str]], *, shape: str | None = None):
+        root = self.repo(name)
+        project = self.coordinator.register_project(name, str(root), project_id=name)
+        task = self.coordinator.create_task(project["id"], "commit a change", shape=shape)
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", _COMMIT_SCRIPT, json.dumps(commits)]
+        )
+        self.assertEqual(worker["status"], "completed")
+        task = self.coordinator.inspect_task(task["id"])["task"]
+        if shape == "critical":
+            self.coordinator.record_task_evidence(
+                task["id"], tip=self._tip(task), command="python3 -m unittest", exit_code=0, cases=3
+            )
+        self.coordinator.approve_task(task["id"], "reviewed")
+        return root, task
+
+    def _tip(self, task: dict) -> str:
+        return self._run_git(Path(task["workspace"]), "rev-parse", f"refs/heads/{task['branch']}")
+
+    def _advance_base(self, root: Path, files: dict[str, str]) -> str:
+        for name, text in files.items():
+            (root / name).write_text(text)
+            self._run_git(root, "add", name)
+        self._run_git(root, "commit", "-qm", "base moved on")
+        return self._run_git(root, "rev-parse", "HEAD")
+
+    def _assert_untouched(self, task: dict, reviewed: str) -> None:
+        workspace = Path(task["workspace"])
+        self.assertEqual(self._tip(task), reviewed)
+        self.assertEqual(self._run_git(workspace, "rev-parse", "HEAD"), reviewed)
+        self.assertEqual(self._run_git(workspace, "symbolic-ref", "HEAD"), f"refs/heads/{task['branch']}")
+        self.assertEqual(self._run_git(workspace, "status", "--porcelain"), "")
+        record = self.coordinator.inspect_task(task["id"])["task"]
+        self.assertEqual(record["status"], "approved")
+        self.assertEqual(record["approval"]["revision"], reviewed)
+        self.assertNotIn("pending_rebase", record["approval"])
+        self.assertNotIn("helm-rebase-", self._run_git(workspace, "worktree", "list"))
+
+    def test_a_moved_base_is_rebased_merged_and_the_approval_records_where_it_came_from(self) -> None:
+        root, task = self._approved("clean", [{"change.txt": "worker\n"}])
+        reviewed = self._tip(task)
+        old_base = self._run_git(root, "merge-base", "HEAD", reviewed)
+        reviewed_patch = subprocess.run(
+            ["git", "-C", str(root), "patch-id", "--stable"],
+            input=self._run_git(root, "diff", old_base, reviewed) + "\n",
+            capture_output=True, text=True, check=True,
+        ).stdout.split()[0]
+        base_tip = self._advance_base(root, {"other.txt": "base\n"})
+
+        with self.assertRaisesRegex(SafetyError, rf"cannot fast-forward.*helm task merge {task['id']} --rebase"):
+            self.coordinator.merge_task(task["id"])
+        self._assert_untouched(task, reviewed)
+
+        merged = self.coordinator.merge_task(task["id"], rebase=True)
+        self.assertEqual(merged["status"], "merged")
+        self.assertEqual((root / "change.txt").read_text(), "worker\n")
+        self.assertEqual((root / "other.txt").read_text(), "base\n")
+        self.assertEqual(self._run_git(root, "rev-parse", "HEAD~1"), base_tip)
+        approval = merged["approval"]
+        self.assertEqual(approval["rebased_from"], reviewed)
+        self.assertEqual(approval["approved_revision"], reviewed)
+        self.assertEqual(approval["rebased_onto"], base_tip)
+        self.assertEqual(approval["patch_id"], reviewed_patch)
+        self.assertEqual(approval["revision"], self._run_git(root, "rev-parse", "HEAD"))
+        self.assertEqual(approval["tree"], self._run_git(root, "rev-parse", "HEAD^{tree}"))
+        audit = [
+            message for message in self.coordinator.inspect_task(task["id"])["messages"]
+            if message["kind"] == "approval-rebased"
+        ]
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["payload"]["rebased_from"], reviewed)
+
+    def test_a_branch_that_already_fast_forwards_is_merged_without_a_rebase(self) -> None:
+        root, task = self._approved("ff", [{"change.txt": "worker\n"}])
+        reviewed = self._tip(task)
+        merged = self.coordinator.merge_task(task["id"], rebase=True)
+        self.assertEqual(merged["status"], "merged")
+        self.assertEqual(self._run_git(root, "rev-parse", "HEAD"), reviewed)
+        self.assertNotIn("rebased_from", merged["approval"])
+
+    def test_a_conflicting_rebase_refuses_and_leaves_the_reviewed_tip(self) -> None:
+        root, task = self._approved("conflict", [{"README.txt": "the worker's line\n"}])
+        reviewed = self._tip(task)
+        self._advance_base(root, {"README.txt": "the base's line\n"})
+        with self.assertRaisesRegex(
+            SafetyError,
+            rf"conflicts.*helm task continue {task['id']} --state-changing --brief \"rebase onto",
+        ):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+
+    def test_a_base_that_already_holds_part_of_the_change_refuses(self) -> None:
+        root, task = self._approved(
+            "partial", [{"a.txt": "first half\n"}, {"b.txt": "second half\n"}]
+        )
+        reviewed = self._tip(task)
+        self._advance_base(root, {"a.txt": "first half\n"})
+        with self.assertRaisesRegex(SafetyError, r"no longer carries the patch that was reviewed"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+        self.assertFalse((root / "b.txt").exists())
+
+    def test_a_critical_task_refuses_because_the_rebased_tip_has_no_suite_evidence(self) -> None:
+        root, task = self._approved("critical", [{"change.txt": "worker\n"}], shape="critical")
+        reviewed = self._tip(task)
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"shaped critical.*fresh suite evidence.*helm task continue"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+
+    def _crash_on(self, task: dict, failing) -> None:
+        real = protection._git
+
+        def crashing(cwd, *args, **kwargs):
+            if failing(args):
+                raise HelmError("simulated crash")
+            return real(cwd, *args, **kwargs)
+
+        with mock.patch.object(protection, "_git", crashing):
+            with self.assertRaisesRegex(HelmError, "simulated crash"):
+                self.coordinator.merge_task(task["id"], rebase=True)
+
+    def test_a_merge_after_a_crash_mid_move_finishes_the_verified_rebase(self) -> None:
+        crash_points = {
+            "crash-ref-moved": lambda args: args[:1] == ("read-tree",),
+            "crash-files-moved": lambda args: args[:1] == ("rev-parse",)
+            and args[-1].endswith("^{tree}") and args[-1] != "HEAD^{tree}",
+        }
+        for name, failing in crash_points.items():
+            with self.subTest(name):
+                root, task = self._approved(name, [{"change.txt": "worker\n"}])
+                reviewed = self._tip(task)
+                base_tip = self._advance_base(root, {"other.txt": "base\n"})
+                self._crash_on(task, failing)
+                record = self.coordinator.inspect_task(task["id"])["task"]
+                self.assertEqual(record["approval"]["revision"], reviewed)
+                self.assertIn("pending_rebase", record["approval"])
+                self.assertNotEqual(self._tip(task), reviewed)
+                # The plain merge a commander would retry with converges too:
+                # the rebase it finishes was verified before anything moved.
+                merged = self.coordinator.merge_task(task["id"])
+                self.assertEqual(merged["status"], "merged")
+                self.assertEqual(merged["approval"]["rebased_from"], reviewed)
+                self.assertEqual(self._run_git(root, "rev-parse", "HEAD~1"), base_tip)
+                self.assertEqual((root / "change.txt").read_text(), "worker\n")
+
+    def test_a_crash_before_anything_moved_leaves_the_reviewed_approval_usable(self) -> None:
+        root, task = self._approved("crash-early", [{"change.txt": "worker\n"}])
+        reviewed = self._tip(task)
+        self._advance_base(root, {"other.txt": "base\n"})
+        self._crash_on(task, lambda args: args[:1] == ("update-ref",))
+        with self.assertRaisesRegex(SafetyError, r"cannot fast-forward"):
+            self.coordinator.merge_task(task["id"])
+        self._assert_untouched(task, reviewed)
+        self.assertEqual(self.coordinator.merge_task(task["id"], rebase=True)["status"], "merged")
+
+    def test_a_crashed_move_that_was_touched_since_is_not_merged(self) -> None:
+        root, task = self._approved("crash-touched", [{"change.txt": "worker\n"}])
+        self._advance_base(root, {"other.txt": "base\n"})
+        self._crash_on(task, lambda args: args[:1] == ("read-tree",))
+        (Path(task["workspace"]) / "change.txt").write_text("edited after the crash\n")
+        with self.assertRaisesRegex(SafetyError, r"re-review is required"):
+            self.coordinator.merge_task(task["id"])
+        record = self.coordinator.inspect_task(task["id"])["task"]
+        self.assertEqual(record["status"], "approval-needed")
+        self.assertIsNone(record["approval"])
+        self.assertFalse((root / "change.txt").exists())
