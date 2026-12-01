@@ -391,29 +391,24 @@ class LaunchMixin:
         domain_payload = {
             "id": domain_id,
             "selection": task.get("domain_selection"),
-            "knowledge": domain_knowledge,
             "omitted_learnings": domain_omitted,
             # Which inherited bases this context carries only as an index.
             "indexed": indexed,
-            "guardrails": domain_guardrails,
             "sources": [str(path) for path in (domain_knowledge_path, domain_guardrails_path) if path is not None],
         }
-        project_payload = {"source": str(project_knowledge_path), "content": project_knowledge, "exists": project_knowledge_exists}
         return {
-            # Keep the assignment schema version stable: these are additive
-            # sections on the existing context document.
-            "schema_version": 1,
+            # 2: the guidance text lives only in `context_sections`; version 1
+            # also copied it into top-level fields, a third of every file.
+            "schema_version": 2,
             "precedence": (
                 ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task", "read-only"]
                 if task.get("read_only")
                 else ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task"]
             ),
-            "safety_rules": {"source": "helm://core-safety-rules", "content": core_safety_rules(task.get("role"))},
             "domain": domain_payload,
             # Base-first composition order, so a worker can see exactly which
             # shared packs it inherited and in what order.
             "domain_chain": domain_chain,
-            "project_knowledge": project_payload,
             "skills": self._skill_record(skills),
             "context_sections": sections,
             "project": {

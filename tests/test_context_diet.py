@@ -41,7 +41,10 @@ class ContextDietTests(HelmTestCase):
         self.assertTrue(indexes, "the shipped software-delivery chain is far over any sensible budget")
         # The selected domain is always whole, and every guardrails file is.
         selected = (helm_root / "domains" / "software-delivery" / "knowledge.md").read_text(encoding="utf-8")
-        self.assertEqual(context["domain"]["knowledge"], selected)
+        self.assertEqual(
+            [s["content"] for s in full if s["source"].endswith("software-delivery/knowledge.md")],
+            [selected],
+        )
         self.assertEqual(
             len(self._by_kind(context, "domain-guardrails")), len(context["domain_chain"]),
         )

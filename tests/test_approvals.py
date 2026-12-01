@@ -113,9 +113,8 @@ class ApprovalTests(HelmTestCase):
         project = self.coordinator.register_project("Roles", str(root), project_id="roles")
         lead = self.coordinator.create_foreman_task(project["id"])
         composed = self.coordinator._context(project, lead, "w-lead")
-        self.assertEqual(composed["safety_rules"]["content"], core_safety_rules("foreman"))
         self.assertEqual(composed["context_sections"][0]["content"], core_safety_rules("foreman"))
-        self.assertNotIn("delegated worker", composed["safety_rules"]["content"])
+        self.assertNotIn("delegated worker", composed["context_sections"][0]["content"])
 
         reviewing = self.coordinator._worker_prompt(
             project, {**lead, "role": "reviewer", "brief": "review it"}, Path("c.json")
@@ -146,8 +145,10 @@ class ApprovalTests(HelmTestCase):
             task["id"], [sys.executable, "-c", ""]
         )
         composed = json.loads(Path(worker["context_file"]).read_text(encoding="utf-8"))
-        rules = self._flat(composed["safety_rules"]["content"])
-        self.assertEqual(composed["safety_rules"]["content"], core_safety_rules("worker"))
+        safety = composed["context_sections"][0]
+        self.assertEqual(safety["kind"], "core-safety")
+        rules = self._flat(safety["content"])
+        self.assertEqual(safety["content"], core_safety_rules("worker"))
 
         # In scope: the work itself, stated so a worker does not ask.
         self.assertIn(

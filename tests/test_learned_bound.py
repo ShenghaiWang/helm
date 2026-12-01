@@ -73,16 +73,16 @@ class BoundLearnedKnowledgeTests(HelmTestCase):
         context = json.loads(Path(worker["context_file"]).read_text(encoding="utf-8"))
         domain = context["domain"]
         self.assertGreater(domain["omitted_learnings"], 0)
-        self.assertIn("learning number 8 ", domain["knowledge"])
-        self.assertNotIn("learning number 1 ", domain["knowledge"])
-        self.assertIn("left out of this context for size", domain["knowledge"])
         section = next(
             s for s in context["context_sections"]
             if s["kind"] == "domain-knowledge" and s["source"].endswith("software-delivery/knowledge.md")
         )
+        self.assertIn("learning number 8 ", section["content"])
+        self.assertNotIn("learning number 1 ", section["content"])
+        self.assertIn("left out of this context for size", section["content"])
         self.assertEqual(section["omitted_learnings"], domain["omitted_learnings"])
         self.assertLessEqual(
-            len(domain["knowledge"]) - len(authored), LEARNED_KNOWLEDGE_BUDGET_BYTES + 2500 + 300,
+            len(section["content"]) - len(authored), LEARNED_KNOWLEDGE_BUDGET_BYTES + 2500 + 300,
         )
 
         # Doctor names the domain and the fix.

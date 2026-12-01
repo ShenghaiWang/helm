@@ -90,10 +90,10 @@ class DomainsSkillsTests(HelmTestCase):
             ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "task"],
         )
         self.assertEqual(context["domain"]["id"], "publishing")
-        self.assertEqual(context["domain"]["knowledge"], "domain facts")
+        self.assertEqual(context["context_sections"][1]["content"], "domain facts")
         self.assertFalse(context["context_sections"][2]["exists"])
         self.assertEqual(context["context_sections"][3]["content"], "project-specific facts")
-        self.assertEqual(context["safety_rules"]["content"], core_safety_rules("worker"))
+        self.assertEqual(context["context_sections"][0]["content"], core_safety_rules("worker"))
         self.assertEqual(worker["agent_id"], "default")
         self.assertEqual(Path(worker["context_file"]).stat().st_mode & 0o777, 0o600)
 
@@ -343,7 +343,11 @@ class DomainsSkillsTests(HelmTestCase):
         future = coordinator.create_task(project["id"], "Prepare another artifact")
         future_worker = coordinator.launch_worker(future["id"], [sys.executable, "-c", ""])
         context = json.loads(Path(future_worker["context_file"]).read_text())
-        self.assertIn("Use captions on artifacts", context["domain"]["knowledge"])
+        selected = next(
+            s for s in context["context_sections"]
+            if s["kind"] == "domain-knowledge" and s["source"] == context["domain"]["sources"][0]
+        )
+        self.assertIn("Use captions on artifacts", selected["content"])
 
     def test_learning_domain_inference_requires_explicit_ambiguous_choice(self) -> None:
         root = self.repo("learning-ambiguous")
