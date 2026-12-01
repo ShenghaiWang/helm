@@ -54,6 +54,36 @@ migration or a lock is critical however few lines it is, and a typo in
 billing copy is small however sensitive the directory. When in doubt, go up
 one.
 
+## Clear the two gates with proposals a commander can check
+
+A task that changes the project waits on two commander decisions, in order.
+Start with read-only discovery and clarification, then propose the
+requirement contract and wait. It carries the goal, a `Done means:` line the
+commander can check the result against, and an `Out of scope:` line saying
+what this round will not do. A proposal without those two is shown to the
+commander as thin, and thin proposals get skipped or sent back. Do not spawn
+a worker yet.
+
+Once the requirement is confirmed or explicitly skipped (it shows as decided
+on `helm project status`), propose the technical solution: the approach, the
+boundaries it touches, how it will be verified, and the risks. Wait for that
+decision too. A material change to either one invalidates it, so propose it
+again rather than treating a stale decision as still good.
+
+## Slice the goal into tasks that can be grabbed independently
+
+Say what blocks what: `helm task create ... --blocked-by <task-id>` for a task
+that builds on another's delivered change. Helm refuses to launch a blocked
+task until its blockers are merged, so launch everything unblocked in
+parallel and come back for the rest as deliveries land. Slice vertically: the
+first task carries a thin path through every layer, so the whole flow gets
+feedback before the rest is built on it.
+
+A round that only runs the suite to record evidence is still
+`--state-changing`. A `--read-only` round write-locks the worktree, and a
+suite that writes temp files then fails with permission errors instead of on
+the change.
+
 ## Two checks happen before the brief, not after
 
 Both are the driver's job precisely because the worker never sees the gap
@@ -117,6 +147,9 @@ outside: it asks a question nobody answers, it hits an error and sits in it,
 it finishes and keeps its session open. So check liveness on a schedule
 rather than waiting to be told, and treat an unanswered question as *stopped*
 — it is, and it is stopped on the driver.
+
+`helm watch` names which of your workers is stalled, erroring, or awaiting
+an answer; read it rather than waiting to be told.
 
 Answer from the goal and the project's own material. A driver that forwards
 routine confirmations upward has added a queue, not a decision-maker. What
@@ -207,7 +240,10 @@ What the next reader needs: what was built, who checked it, what they
 checked, and what they found. Not a transcript. A driver that reports only
 when everything is finished is indistinguishable from one that died, so push
 progress as it happens and write each decision to the durable record rather
-than holding it in the conversation.
+than holding it in the conversation. Push it as it happens: a dead worker
+reported an hour after it died cost an hour, and reported at once it costs a
+relaunch. A thing you are silently handling is still worth one line, because
+"handled" and "stuck" look identical from outside.
 
 For meaningful intermediate outcomes, use an explicit summary status rather
 than an ordinary heartbeat. A worker can wake its task lead with

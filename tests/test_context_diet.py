@@ -41,7 +41,10 @@ class ContextDietTests(HelmTestCase):
         self.assertTrue(indexes, "the shipped software-delivery chain is far over any sensible budget")
         # The selected domain is always whole, and every guardrails file is.
         selected = (helm_root / "domains" / "software-delivery" / "knowledge.md").read_text(encoding="utf-8")
-        self.assertEqual(context["domain"]["knowledge"], selected)
+        self.assertEqual(
+            [s["content"] for s in full if s["source"].endswith("software-delivery/knowledge.md")],
+            [selected],
+        )
         self.assertEqual(
             len(self._by_kind(context, "domain-guardrails")), len(context["domain_chain"]),
         )
@@ -64,8 +67,8 @@ class ContextDietTests(HelmTestCase):
         self.assertEqual(kinds[0], "core-safety")
         self.assertEqual(kinds[-1], "task")
         # The size is recorded where inspect and the ledger read it.
-        self.assertEqual(context["size"]["bytes"], sum(len(s["content"]) for s in context["context_sections"]))
-        self.assertLess(context["size"]["bytes"], 80_000)
+        self.assertEqual(context["size"]["bytes"], Path(worker["context_file"]).stat().st_size)
+        self.assertLess(sum(len(s["content"]) for s in context["context_sections"]), 80_000)
         # A domain that declares itself always in full is never indexed.
         full_ids = {Path(s["source"]).parent.name for s in full}
         self.assertIn("spec-driven-development", full_ids)

@@ -401,6 +401,25 @@ class WorkerProtocolTests(HelmTestCase):
             [h["worker_id"] for h in self.coordinator.project_status(project["id"])["needs_attention"]],
         )
 
+    def test_a_lead_reads_what_needs_attention_before_the_state_of_play(self) -> None:
+        root = self.repo("attentionfirst")
+        project = self.coordinator.register_project(
+            "Attention", str(root), project_id="attentionfirst"
+        )
+        self.coordinator.record_situation(project["id"], "the trailer is waiting on audio")
+        task = self.coordinator.create_task(project["id"], "mix the audio")
+        worker = self.coordinator.prepare_external_worker(
+            task["id"], [sys.executable, "-c", ""]
+        )
+        self.coordinator.record_worker_message(worker["id"], "question", "which mix?")
+
+        brief = self.coordinator.foreman_brief(project["id"])
+
+        self.assertIn(f"- {worker['id']} [", brief)
+        self.assertLess(
+            brief.index("NEEDS ATTENTION NOW:"), brief.index("CURRENT STATE OF PLAY")
+        )
+
     def test_a_foreman_is_told_it_is_the_foreman_not_the_worker(self) -> None:
         # The foreman is launched down the same path as any worker, so it used
         # to open by being told it was "Helm's delegated worker for this task"

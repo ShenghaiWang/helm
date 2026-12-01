@@ -391,29 +391,24 @@ class LaunchMixin:
         domain_payload = {
             "id": domain_id,
             "selection": task.get("domain_selection"),
-            "knowledge": domain_knowledge,
             "omitted_learnings": domain_omitted,
             # Which inherited bases this context carries only as an index.
             "indexed": indexed,
-            "guardrails": domain_guardrails,
             "sources": [str(path) for path in (domain_knowledge_path, domain_guardrails_path) if path is not None],
         }
-        project_payload = {"source": str(project_knowledge_path), "content": project_knowledge, "exists": project_knowledge_exists}
         return {
-            # Keep the assignment schema version stable: these are additive
-            # sections on the existing context document.
-            "schema_version": 1,
+            # 2: the guidance text lives only in `context_sections`; version 1
+            # also copied it into top-level fields, a third of every file.
+            "schema_version": 2,
             "precedence": (
                 ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task", "read-only"]
                 if task.get("read_only")
                 else ["core-safety", "domain-knowledge", "domain-guardrails", "project-knowledge", "skills", "task"]
             ),
-            "safety_rules": {"source": "helm://core-safety-rules", "content": core_safety_rules(task.get("role"))},
             "domain": domain_payload,
             # Base-first composition order, so a worker can see exactly which
             # shared packs it inherited and in what order.
             "domain_chain": domain_chain,
-            "project_knowledge": project_payload,
             "skills": self._skill_record(skills),
             "context_sections": sections,
             "project": {
@@ -1069,14 +1064,21 @@ class LaunchMixin:
         task["skills"] = context.get("skills", {})
         # How big the assignment was, and which bases it only indexed: the
         # number the context diet is judged by, kept where `helm inspect` and
-        # the ledger can read it.
+        # the ledger can read it. The bytes are the file's own, size field
+        # included, so the loop settles the digits that field adds.
         context["size"] = {
-            "bytes": sum(len(section.get("content") or "") for section in context.get("context_sections", [])),
+            "bytes": 0,
             "indexed": list(context.get("domain", {}).get("indexed") or []),
         }
-        task["context_bytes"] = context["size"]["bytes"]
+        while True:
+            context_text = json.dumps(context, indent=2) + "\n"
+            written = len(context_text.encode("utf-8", errors="replace"))
+            if written == context["size"]["bytes"]:
+                break
+            context["size"]["bytes"] = written
+        task["context_bytes"] = written
         task["context_indexed"] = context["size"]["indexed"]
-        _write_private_text(context_file, json.dumps(context, indent=2) + "\n")
+        _write_private_text(context_file, context_text)
         _write_private_text(log_file, "")
         # An agent CLI is told where its assignment is; a plain external
         # worker command has no prompt slot and is left exactly as configured.
