@@ -295,6 +295,24 @@ class RootDriverTests(HelmTestCase):
         driver, how = self.coordinator.driver_resolution(task["id"])
         self.assertEqual((driver["id"], how), (lead["id"], "creator"))
 
+    def test_a_long_routed_request_reaches_the_lead_whole(self) -> None:
+        """The role document comes first, so the brief limit cut the request."""
+        project = self._project("longask")
+        finished = self.coordinator.create_task(project["id"], "a first line\n" + "body " * 500)
+        with self.coordinator.store.locked() as data:
+            data["tasks"][finished["id"]]["status"] = "completed"
+        request = "please do this: " + "detail " * 3000 + "AND THE LAST STEP"
+        lead = self.coordinator.create_foreman_task(project["id"], request=request)
+        self.assertLessEqual(len(lead["brief"]), 20_000)
+        self.assertIsNone(lead["brief_truncated"])
+        spills = list((self.state.directory / "briefs").glob("requests-longask-*.md"))
+        self.assertEqual(len(spills), 1)
+        self.assertIn("AND THE LAST STEP", spills[0].read_text(encoding="utf-8"))
+        self.assertIn(f"READ ALL OF THEM at\n  {spills[0]}", lead["brief"])
+        # The unmerged list names each task in one line, not its brief.
+        self.assertIn(f"- {finished['id']} [completed] ", lead["brief"])
+        self.assertNotIn("body body", lead["brief"])
+
     def test_a_lead_standing_down_hands_its_work_to_the_root(self) -> None:
         project, lead, task = self._lead_with_task("stooddown")
         with self.coordinator.store.locked() as data:

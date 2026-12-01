@@ -1,7 +1,7 @@
 """Values Helm validates and stamps: ids, timestamps, bounded text.
 
 Layered below `state` and the coordinator package: this module imports only
-`errors` and `runtimes`, so anything above it can reach these without core.
+`errors`, `paths` and `runtimes`, so anything above it can reach these without core.
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ import re
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 from typing import Any, Sequence
 
 from . import runtimes
 from .errors import HelmError, SafetyError
+from .paths import _private_dir, _write_private_text
 
 
 
@@ -84,28 +86,62 @@ def _safe_text(value: Any, default: str = "") -> str:
     return text[: SAFE_TEXT_LIMIT - len(notice)] + notice
 
 
-def _bounded_brief(value: Any) -> tuple[str, dict[str, int] | None]:
+_BRIEF_CUT_NOTICE = (
+    "\n\n[...Helm cut this brief at {limit} characters; {dropped} more are not "
+    "shown and could not be kept. Ask whoever assigned this task for the rest "
+    "before you act on it.]"
+)
+_BRIEF_SPILL_NOTICE = (
+    "\n\n[...this brief is {chars} characters, past Helm's {limit}-character "
+    "limit, so it stops here. READ THE FULL BRIEF at\n  {path}\nbefore you act: "
+    "everything past this point is only in that file.]"
+)
+
+
+def spill_text(path: Path, text: str) -> bool:
+    """Write `text` whole to a Helm-private file; whether it was kept."""
+    try:
+        _private_dir(path.parent)
+        _write_private_text(path, text)
+    except (OSError, SafetyError):
+        return False
+    return True
+
+
+def _bounded_brief(
+    value: Any, spill: Path | None = None
+) -> tuple[str, dict[str, Any] | None]:
     """A brief bounded like any field, plus a record of the cut when there was one.
 
-    The marker `_safe_text` leaves tells the agent reading the brief. Nobody
-    told the caller who wrote it, and nothing on the task said so: a
-    reviewer's acceptance contract fell off the end of its brief and the
-    review went ahead without anyone knowing it had. The record is for the
-    task, so `helm inspect` shows it; the caller prints the warning.
+    A cut brief was lossy: the agent read a notice telling it to ask "the
+    author" to re-report, which a brief has no author to do. So when the
+    caller names `spill`, the whole brief is written there first and the
+    notice tells the agent to read that file. The record is for the task, so
+    `helm inspect` shows it; the caller prints the warning.
     """
     text = str(value if value is not None else "").strip()
-    bounded = _safe_text(text).strip()
-    if bounded == text:
-        return bounded, None
-    return bounded, {"chars": len(text), "limit": SAFE_TEXT_LIMIT}
+    if len(text) <= SAFE_TEXT_LIMIT:
+        return text, None
+    cut: dict[str, Any] = {"chars": len(text), "limit": SAFE_TEXT_LIMIT}
+    if spill is not None and spill_text(spill, text):
+        cut["path"] = str(spill)
+        notice = _BRIEF_SPILL_NOTICE.format(chars=len(text), limit=SAFE_TEXT_LIMIT, path=spill)
+    else:
+        notice = _BRIEF_CUT_NOTICE.format(limit=SAFE_TEXT_LIMIT, dropped=len(text) - SAFE_TEXT_LIMIT)
+    return text[: SAFE_TEXT_LIMIT - len(notice)].rstrip() + notice, cut
 
 
-def _warn_brief_truncated(task_id: str, cut: dict[str, int]) -> None:
+def _warn_brief_truncated(task_id: str, cut: dict[str, Any]) -> None:
+    kept = (
+        f"The whole brief is at {cut['path']} and the agent is told to read it."
+        if cut.get("path")
+        else "Everything past it is missing from what the agent reads. "
+        "Put long material in a file in the worktree and name the path in the brief."
+    )
     print(
         f"WARNING: the brief for task {task_id} was {cut['chars']} characters and "
-        f"was cut to the {cut['limit']}-character limit; everything past it is "
-        "missing from what the agent reads. Recorded on the task as brief_truncated. "
-        "Put long material in a file in the worktree and name the path in the brief.",
+        f"was cut to the {cut['limit']}-character limit. Recorded on the task as "
+        f"brief_truncated. {kept}",
         file=sys.stderr,
     )
 

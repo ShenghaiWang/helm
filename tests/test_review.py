@@ -1365,10 +1365,19 @@ class ReviewTests(HelmTestCase):
         project = self.coordinator.register_project("Long", str(root), project_id="longbrief")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            task = self.coordinator.create_task(project["id"], "y" * 25_000)
-        self.assertEqual(task["brief_truncated"], {"chars": 25_000, "limit": 20_000})
+            task = self.coordinator.create_task(project["id"], "y" * 24_000 + " THE END")
+        spilled = self.state.directory / "briefs" / f"{task['id']}.md"
+        self.assertEqual(
+            task["brief_truncated"], {"chars": 24_008, "limit": 20_000, "path": str(spilled)}
+        )
         self.assertIn("WARNING", stderr.getvalue())
-        self.assertIn("25000 characters", stderr.getvalue())
+        self.assertIn("24008 characters", stderr.getvalue())
+        # Lossless: the whole brief is kept, private, and the agent is told to read it.
+        self.assertTrue(spilled.read_text(encoding="utf-8").endswith("THE END"))
+        self.assertEqual(spilled.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"READ THE FULL BRIEF at\n  {spilled}", task["brief"])
+        self.assertNotIn("re-report", task["brief"])
+        self.assertLessEqual(len(task["brief"]), 20_000)
 
         short = self.coordinator.create_task(project["id"], "a normal brief")
         self.assertIsNone(short["brief_truncated"])

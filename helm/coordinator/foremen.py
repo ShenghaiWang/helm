@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import re
 import time
@@ -17,7 +18,14 @@ from typing import Any
 from ..errors import HelmError, SafetyError
 from ..naming import task_name, ticket_of, title_of
 from ..paths import canonical
-from ..values import FOREMAN_DOMAIN, FOREMAN_RULES, _TERMINAL_WORKER_TASK_STATES, now
+from ..values import (
+    FOREMAN_DOMAIN,
+    FOREMAN_RULES,
+    SAFE_TEXT_LIMIT,
+    _TERMINAL_WORKER_TASK_STATES,
+    now,
+    spill_text,
+)
 
 #: Work past the point of needing a driver: delivered, or dropped on purpose.
 _DELIVERED_OR_DROPPED = {"merged", "pr-merged", "discarded"}
@@ -570,8 +578,19 @@ class ForemenMixin:
                 "these to this project and is waiting; they are not a summary "
                 "of past work. Do not stand down while one is unanswered:"
             )
-            for entry in pending:
-                lines.append(f"- [{entry['at'][:10]}] {entry['text']}")
+            block = "\n".join(f"- [{entry['at'][:10]}] {entry['text']}" for entry in pending)
+            # The role document comes first, so a long request is what the
+            # brief limit cut. Kept whole in a file instead, and pointed at.
+            room = SAFE_TEXT_LIMIT - len(FOREMAN_RULES) - self._FOREMAN_STATE_RESERVE
+            if len(block) > room:
+                digest = hashlib.sha256(block.encode("utf-8")).hexdigest()[:12]
+                spill = self.store.directory / "briefs" / f"requests-{project_id}-{digest}.md"
+                if spill_text(spill, block):
+                    block = block[: room - 300].rstrip() + (
+                        "\n[...the routed requests run past what this brief can hold. "
+                        f"READ ALL OF THEM at\n  {spill}\nbefore you act.]"
+                    )
+            lines.append(block)
         lines.extend([
             "",
             "CURRENT STATE OF PLAY (re-read it with `helm project status "
@@ -590,8 +609,12 @@ class ForemenMixin:
             lines.append("")
             lines.append("UNMERGED WORK (you may drive it; only the human merges):")
             for entry in status["unmerged"]:
-                lines.append(f"- [{entry['status']}] {entry['task_id']} {entry['brief']}")
+                name = task_name(data["tasks"].get(entry["task_id"]), fallback=entry["task_id"])
+                lines.append(f"- {entry['task_id']} [{entry['status']}] {name}")
         return "\n".join(lines)
+
+    #: Room left in a lead's brief for the state of play after its rules and requests.
+    _FOREMAN_STATE_RESERVE = 3000
 
     def create_foreman_task(
         self,

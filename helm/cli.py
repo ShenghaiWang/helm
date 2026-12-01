@@ -1353,7 +1353,11 @@ def _print_inspect(report: dict[str, Any]) -> None:
         cut = task["brief_truncated"]
         print(
             f"  BRIEF TRUNCATED: {cut.get('chars')} characters cut to {cut.get('limit')}; "
-            "the agent never saw the rest"
+            + (
+                f"the whole brief is at {cut['path']}"
+                if cut.get("path")
+                else "the agent never saw the rest"
+            )
         )
     if task.get("shape"):
         print(

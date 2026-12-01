@@ -1453,6 +1453,7 @@ class LaunchMixin:
         foreman is driving is refused the same way a fresh worker task is,
         until the requirement and solution gates are decided.
         """
+        whole_brief = brief
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("a round needs its own brief")
@@ -1519,6 +1520,11 @@ class LaunchMixin:
             self.root_takes_driverless_locked(data, task)
             was_read_only = bool(task.get("read_only"))
             rounds = task.setdefault("rounds", [])
+            if brief_cut:
+                brief, brief_cut = _bounded_brief(
+                    whole_brief,
+                    spill=self.store.directory / "briefs" / f"{task_id}-round-{len(rounds) + 2}.md",
+                )
             rounds.append({
                 "brief": task["brief"], "ended_at": now(),
                 "brief_truncated": task.get("brief_truncated"),

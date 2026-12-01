@@ -536,6 +536,7 @@ class LifecycleMixin:
         blocked_by: list[str] | None = None,
         adopt_dirty_base: bool = False,
     ) -> dict[str, Any]:
+        whole_brief = brief
         brief, brief_cut = _bounded_brief(brief)
         if not brief:
             raise HelmError("task brief is required")
@@ -755,6 +756,10 @@ class LifecycleMixin:
                             f"(change it with helm project domain {project['id']} <domain-id>)"
                         )
                     task_id = new_id("t")
+                    if brief_cut:
+                        brief, brief_cut = _bounded_brief(
+                            whole_brief, spill=self.store.directory / "briefs" / f"{task_id}.md"
+                        )
                     if role == "worker" and not read_only and self.caller_role() == "foreman":
                         # The authoritative check-and-consume: phase 1 above
                         # already fast-failed on an unsettled or already-spent
