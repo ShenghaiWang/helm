@@ -1,6 +1,19 @@
 {
   "//": "Tracked, so a fresh clone gets this with nothing to install. Both hooks call helm's own CLI by module name and use no absolute paths, so they work in any checkout on any machine.",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "//": "The root coordinator never edits projects/ or state/ itself; this denies it and points at `helm route`. Helm's workers and leads carry HELM_WORKER_ID and are never blocked. `|| true` keeps a missing script or interpreter from ever turning into a block (exit 2).",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/hooks/root_edit_guard.py\" 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
