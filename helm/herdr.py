@@ -3780,8 +3780,7 @@ class HerdrAdapter:
     def _review_target(self, project: dict[str, Any], task: dict[str, Any]) -> str:
         """The commit a review diffs against, having checked there is a diff.
 
-        Which commit is `resolve_review_base`'s call, shared with `helm task
-        approve` so the approval records exactly the base this review used.
+        Which commit is `resolve_review_base`'s call.
 
         An empty target is refused outright. A reviewer handed a branch with
         no commits truthfully reports that there is nothing to review, Helm

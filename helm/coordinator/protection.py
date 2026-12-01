@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import HelmError, SafetyError
-from ..git import _git, resolve_review_base, shed_adopted_refs
+from ..git import _git, base_after_merges, shed_adopted_refs
 from ..paths import _file_digest, canonical, inside
 from ..values import (
     DELIVERED_TASK_STATES,
@@ -94,6 +94,19 @@ def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
         ["git", "-C", str(cwd), "merge-base", "--is-ancestor", ancestor, descendant],
         capture_output=True,
     ).returncode == 0
+
+
+def _pinned_review_base(cwd: Path, task: dict[str, Any], revision: str) -> str | None:
+    """The task's pinned cut point, when it is the base its review diffed from."""
+    pinned = str(task.get("base_revision") or "").strip()
+    if not pinned:
+        return None
+    commit = _git(cwd, "rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}", check=False)
+    if not commit or not _is_ancestor(cwd, commit, revision):
+        return None
+    if base_after_merges(cwd, task, commit):
+        return None
+    return commit
 
 
 def _patch_fingerprint(cwd: Path, base: str, tip: str) -> dict[str, Any]:
@@ -2012,15 +2025,18 @@ class ProtectionMixin:
             revision = _git(workspace, "rev-parse", "HEAD")
             branch_tip = _git(workspace, "rev-parse", f"refs/heads/{task['branch']}")
             tree = _git(workspace, "rev-parse", "HEAD^{tree}")
-            # What the reviewer was shown, recorded rather than re-derived
-            # later from refs that can be rewritten: the base its diff was
-            # taken against, by the review's own resolution, and the patch
-            # from there to the approved revision. `--rebase` replays exactly
-            # that range and nothing below it.
-            review_base = _git(workspace, "rev-parse", "--verify", "--quiet",
-                               f"{resolve_review_base(workspace, task)}^{{commit}}", check=False)
+            # What the reviewer was shown, recorded so `--rebase` replays
+            # exactly that range and nothing below it. Only the pinned cut
+            # point is known without re-reading refs: it is fixed at task
+            # creation, so while it is an ancestor of the approved revision
+            # and nothing advanced the review past it, the review diffed
+            # `base_revision..revision`. Every other resolution is a
+            # merge-base of live refs, which a reset between review and
+            # approval moves, widening the range over a commit the review
+            # never showed. Those record no base, and `--rebase` refuses.
+            review_base = _pinned_review_base(workspace, task, revision)
             reviewed_fingerprint = None
-            if review_base and _is_ancestor(workspace, review_base, revision):
+            if review_base:
                 with contextlib.suppress(HelmError):
                     reviewed_fingerprint = _patch_fingerprint(workspace, review_base, revision)
             task["approval"] = {
@@ -2471,9 +2487,9 @@ class ProtectionMixin:
         fingerprint = approval.get("reviewed_fingerprint")
         if not (old_base and fingerprint):
             raise SafetyError(
-                f"refusing --rebase: this approval does not record the base its review was relative "
-                f"to, so the reviewed range cannot be told apart from {base}; {unchanged}. Rebase it "
-                f"in a round and re-approve: {next_step}; then helm task approve {task_id}"
+                f"refusing --rebase: this task's review base is not pinned, so the reviewed range "
+                f"cannot be told apart from {base}; {unchanged}. Rebase it in a --state-changing "
+                f"round and re-approve: {next_step}; then helm task approve {task_id}"
             )
         if not (_is_ancestor(workspace, old_base, base_tip) and _is_ancestor(workspace, old_base, reviewed)):
             raise SafetyError(

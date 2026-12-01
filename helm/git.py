@@ -81,10 +81,7 @@ def base_after_merges(cwd: Path, task: dict[str, Any], pinned: str) -> str:
 def resolve_review_base(cwd: Path, task: dict[str, Any]) -> str:
     """The commit a review of `task` diffs against: the one place it is decided.
 
-    The review hands the reviewer `base...branch`, and `helm task approve`
-    records this same answer as the base that review was relative to, so
-    `merge --rebase` can tell the reviewed range apart from everything below
-    it. Two derivations would drift, and the drift is a range nobody read.
+    The review hands the reviewer `base...branch`.
 
     A base branch moves. The author measured against the commit it pointed
     at when the work started; the reviewer resolves the same name an hour

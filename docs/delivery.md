@@ -127,9 +127,12 @@ opt-in; without it nothing is rebased.
 - The replay runs in a scratch worktree with hooks disabled, so neither the
   task branch nor its worktree moves until the result is verified.
 - `helm task approve` records what the reviewer was shown: `review_base`,
-  the commit the review diffed against (resolved by the same function the
-  review uses), and `reviewed_fingerprint`, the patch from there to the
-  approved revision. Refs can be rewritten, so `--rebase` re-derives neither.
+  the commit the review diffed against, and `reviewed_fingerprint`, the patch
+  from there to the approved revision. Only the task's pinned cut point
+  (`base_revision`) qualifies, and only while it is an ancestor of the
+  approved revision and the review did not advance past it; any other review
+  base is a merge-base of refs that can move between review and approval, so
+  none is recorded and `--rebase` refuses. Plain merge is unaffected.
 - It replays exactly `review_base..reviewed-tip`, and only if the current base
   still contains `review_base`. A base rewritten anywhere below it, before or
   after approval, refuses rather than replay a commit the review never saw.
