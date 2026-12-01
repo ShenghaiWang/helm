@@ -987,9 +987,11 @@ class ProtectionMixin:
 
         The root's small task skips the requirement/solution pair on the
         strength of its shape. A re-shape away from small says that premise
-        was wrong, so the pair it skipped is owed on the task itself.
+        was wrong, so the pair it skipped is owed on the task itself, and a
+        later re-shape back to small does not discharge it.
         """
-        if not task.get("gate_waiver") or (task.get("shape") or "standard") == "small":
+        waiver = task.get("gate_waiver")
+        if not waiver or ((task.get("shape") or "standard") == "small" and not waiver.get("voided_at")):
             return None
         gates = task.get("gates") or {}
         owed = [

@@ -1,4 +1,4 @@
-"""Small work the root creates skips the gate pair and the lead, never the review."""
+"""Small work skips the gate pair (and, for the root, the lead), never the review."""
 
 from __future__ import annotations
 
@@ -71,12 +71,87 @@ class LightPathTests(HelmTestCase):
             self.assertIsNone(cli._ensure_foreman(self.coordinator, project["id"], task_id=task["id"]))
         self.assertEqual(started, [])
 
-    def test_a_leads_small_task_still_needs_its_gate_pair(self) -> None:
-        project = self._project("lightlead-gated")
+    def _confirm_lead_pair(self, lead_task: dict, lead: dict) -> None:
+        for gate_type in ("requirement", "solution"):
+            with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+                self.coordinator.propose_gate(lead_task["id"], gate_type, f"{gate_type}: X")
+            self.coordinator.decide_gate(lead_task["id"], gate_type, confirm=True, skip=False)
+
+    def test_a_leads_small_task_skips_its_gate_pair_on_the_record(self) -> None:
+        project = self._project("lightlead-waived")
+        lead_task, lead = self._live_lead(project["id"])
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            task = self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+            # Standard work from the same lead still needs the pair.
+            with self.assertRaisesRegex(HelmError, "requirement gate has not been proposed"):
+                self.coordinator.create_task(project["id"], "a feature")
+        self.assertEqual(task["gate_waiver"]["reason"], "shape")
+        self.assertEqual(task["gate_waiver"]["shape"], "small")
+        self.assertEqual(task["gate_waiver"]["by"], lead["id"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--state-dir", str(self.state.directory), "inspect", task["id"]]), 0)
+        self.assertIn(f"gates skipped: created by lead {lead['id']} shaped small", out.getvalue())
+        # A confirmed pair is neither needed nor spent by a lead's small task.
+        self._confirm_lead_pair(lead_task, lead)
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            again = self.coordinator.create_task(project["id"], "another icon", shape="small")
+            self.assertEqual(again["gate_waiver"]["by"], lead["id"])
+            self.assertIsNone(self.state.load()["tasks"][lead_task["id"]]["gates"].get("bound_task_id"))
+            feature = self.coordinator.create_task(project["id"], "a feature")
+        self.assertIsNone(feature["gate_waiver"])
+        self.assertEqual(self.state.load()["tasks"][lead_task["id"]]["gates"]["bound_task_id"], feature["id"])
+
+    def test_a_leads_small_task_is_not_approved_without_its_review(self) -> None:
+        project = self._project("lightlead-review")
         _lead_task, lead = self._live_lead(project["id"])
         with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
-            with self.assertRaisesRegex(HelmError, "requirement gate has not been proposed"):
-                self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+            task = self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+        worker = self.coordinator.prepare_external_worker(
+            task["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        self.commit_on_task_branch(task)
+        self.coordinator.record_worker_message(worker["id"], "result", "done; suite green")
+        with self.assertRaisesRegex(SafetyError, rf"shaped small.*no review has been run.*helm review {task['id']}"):
+            self.coordinator.approve_task(task["id"], "looks fine")
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            with self.assertRaisesRegex(SafetyError, "the human's, held at the Helm root"):
+                self.coordinator.approve_task(task["id"], "self-approved")
+        self.pass_review(task)
+        self.assertEqual(self.coordinator.approve_task(task["id"], "reviewed")["status"], "approved")
+
+    def test_a_lead_cannot_lower_a_shape_to_dodge_its_gates(self) -> None:
+        project = self._project("lightlead-downgrade")
+        lead_task, lead = self._live_lead(project["id"])
+        self._confirm_lead_pair(lead_task, lead)
+        as_lead = mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]})
+        with as_lead:
+            gated = self.coordinator.create_task(project["id"], "a feature")
+            with self.assertRaisesRegex(SafetyError, "only the commander lowers a task's shape"):
+                self.coordinator.reshape_task(gated["id"], "small", reason="it is tiny really")
+            small = self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+            # Raising is allowed, and voids the waiver for good.
+            self.coordinator.reshape_task(small["id"], "standard", reason="it reaches config")
+            with self.assertRaisesRegex(SafetyError, "only the commander lowers a task's shape"):
+                self.coordinator.reshape_task(small["id"], "small", reason="never mind")
+        tasks = self.state.load()["tasks"]
+        self.assertEqual(tasks[gated["id"]]["shape"], "standard")
+        self.assertIsNone(tasks[gated["id"]]["gate_waiver"])
+        self.assertEqual(tasks[small["id"]]["gate_waiver"]["voided_by_shape"], "standard")
+        # Even the root's re-shape back to small leaves the skipped gates owed,
+        # and a lead's state-changing round on the task is refused until then.
+        self.coordinator.reshape_task(small["id"], "small", reason="the root says small")
+        worker = self.coordinator.prepare_external_worker(
+            small["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        self.commit_on_task_branch(small)
+        self.coordinator.record_worker_message(worker["id"], "result", "done; suite green")
+        self.pass_review(small)
+        with self.assertRaisesRegex(SafetyError, "skipped the requirement/solution gates"):
+            self.coordinator.approve_task(small["id"], "ok")
+        with as_lead:
+            with self.assertRaisesRegex(HelmError, "skipped the requirement/solution gates"):
+                self.coordinator.continue_task(small["id"], "next round", read_only=False)
 
     def test_a_small_task_is_not_approved_or_merged_without_its_review(self) -> None:
         project = self._project("lightreview")

@@ -1526,9 +1526,16 @@ class LaunchMixin:
                 # that reached state-changing rounds without ever consuming a
                 # pair (e.g. created directly by root, which bypasses the
                 # gate) binds it here instead of refusing.
-                self._require_gates_confirmed(
-                    data, task["project_id"], consume_for_task_id=task_id
-                )
+                if task.get("gate_waiver"):
+                    # A small task never held the lead's pair; once
+                    # re-shaped it owes its own instead.
+                    refusal = self._gate_waiver_refusal(task)
+                    if refusal is not None:
+                        raise HelmError(refusal)
+                else:
+                    self._require_gates_confirmed(
+                        data, task["project_id"], consume_for_task_id=task_id
+                    )
             project = self._project(data, task["project_id"])
             self.root_takes_driverless_locked(data, task)
             was_read_only = bool(task.get("read_only"))
