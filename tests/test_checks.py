@@ -75,6 +75,9 @@ class DeclaredChecksTests(HelmTestCase):
         task, tip, worker = self._worked(coordinator, project, "rename a label", shape="small")
         context = json.loads(Path(worker["context_file"]).read_text(encoding="utf-8"))
         self.assertFalse(context["task"]["checks"][0]["gates_approval"])
+        full_tip = self._run_git(Path(task["workspace"]), "rev-parse", tip)
+        numstat = self._run_git(Path(task["workspace"]), "diff", "--numstat", f"{task['base_branch']}...{full_tip}")
+        coordinator.record_shape_check(task["id"], numstat, full_tip)
         review = coordinator.create_task(
             project["id"], "review it", role="reviewer", reviews=task["id"], read_only=True
         )

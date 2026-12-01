@@ -341,6 +341,27 @@ The confirmed pair then becomes the contract later review rounds are judged
 against. The void is permanent: re-shaping the task back to `small` does not
 discharge the gates it owes.
 
+Growing the change does not keep the waiver. Every review records its shape
+check against the exact tip it reviews, and when a `small` task's diff is not
+small (a risky path, or more than 200 changed lines) Helm re-shapes the task
+itself to the shape the check suggests, with the reason `shape check`. That
+voids the waiver like any other re-shape. `helm task approve` refuses a small
+or waived task until a shape check exists for the tip being approved ("no
+shape check for this tip; run helm review"), and refuses one still shaped
+`small` whose check found a mismatch. `helm task merge` re-checks the owed
+gates, so raising an approved small task's shape stops its merge until they
+are decided.
+
+A project that declines review (`"review": false`) gets no light path. Its
+small work would otherwise have neither gates nor a review, so a lead's small
+task there needs a confirmed pair like any other, and the root's carries no
+waiver.
+
+One limit remains. The check sees size and paths, not substance: a change that
+is standard work in kind but stays under 200 lines and off every risky path
+passes it. The reviewer of a small task is told so, and asked to name the shape
+the change should be and return CHANGES-REQUESTED when it is not small.
+
 Only the root lowers a shape. Any caller may raise one, but a lead or worker
 that runs `helm task shape` to a smaller shape is refused, so an agent cannot
 re-shape standard work to `small` to waive its own checks; a waiver exists

@@ -236,8 +236,34 @@ class ShapeTests(HelmTestCase):
             adapter.run_review_cycle(task["id"], timeout=0.01)
         self.assertIn("SHAPE CHECK: this task is shaped small", seen[0])
         self.assertIn("migrations/001_users.sql (migration)", seen[0])
-        recorded = self.state.load()["tasks"][task["id"]]["shape_check"]
-        self.assertEqual(recorded["suggested"], "critical")
+        live = self.state.load()["tasks"][task["id"]]
+        self.assertEqual(live["shape_check"]["suggested"], "critical")
+        self.assertRegex(live["shape_check"]["tip"], r"^[0-9a-f]{40}$")
+        # The check raises the small task it outgrew, and tells the reviewer so.
+        self.assertEqual(live["shape"], "critical")
+        self.assertEqual(live["shape_history"][-1]["reason"], "shape check")
+        self.assertIn("Helm has re-shaped the task to critical", seen[0])
+
+    def test_a_clean_small_review_still_asks_the_reviewer_to_judge_the_shape(self) -> None:
+        project = self._project("cleansmall")
+        task = self.coordinator.create_task(project["id"], "tiny tweak", shape="small", shape_reason="one line")
+        self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        self.commit_on_task_branch(task)
+        seen: list[str] = []
+
+        def capture(project_id, brief, **kwargs):
+            seen.append(brief)
+            raise HelmError("stop here; the brief is what this test is about")
+
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        with mock.patch.object(self.coordinator, "create_task", side_effect=capture), \
+             mock.patch.object(self.coordinator, "pick_reviewer_agent", return_value={
+                 "agent": "codex", "command": None, "independence": "different-runtime", "reason": "test",
+             }), \
+             self.assertRaises(HelmError):
+            adapter.run_review_cycle(task["id"], timeout=0.01)
+        self.assertIn("SHAPE: this task is shaped small, so its gates and review were sized for small work", seen[0])
+        self.assertEqual(self.state.load()["tasks"][task["id"]]["shape"], "small")
 
     def test_a_small_task_the_check_calls_critical_is_re_shaped_before_approval(self) -> None:
         project = self._project("reshaped")
@@ -247,12 +273,11 @@ class ShapeTests(HelmTestCase):
             "subprocess.run(['git','add','auth_tokens.py'],check=True); subprocess.run(['git','commit','-qm','t'],check=True)"
         )
         self.coordinator.launch_worker(task["id"], [sys.executable, "-c", code])
-        data = self.state.load()
-        data["tasks"][task["id"]]["shape_check"] = {
-            "shape": "small", "suggested": "critical", "findings": ["touches auth_tokens.py (auth)"], "mismatch": True,
-        }
-        self.state.save(data)
-        with self.assertRaisesRegex(SafetyError, "helm task shape"):
+        self.pass_review(task)
+        reshaped = self.state.load()["tasks"][task["id"]]
+        self.assertEqual(reshaped["shape"], "critical")
+        self.assertEqual(reshaped["shape_history"][-1], {**reshaped["shape_history"][-1], "from": "small", "reason": "shape check"})
+        with self.assertRaisesRegex(SafetyError, "requirement and solution gates are owed.*helm gate propose"):
             self.coordinator.approve_task(task["id"], "looks fine")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -262,11 +287,9 @@ class ShapeTests(HelmTestCase):
             ]), 0)
             self.assertEqual(cli.main(["--state-dir", str(self.state.directory), "inspect", task["id"]]), 0)
         text = out.getvalue()
-        self.assertIn("is now shaped standard (was small)", text)
+        self.assertIn("is now shaped standard (was critical)", text)
         self.assertIn("shape check: touches auth_tokens.py", text)
-        reshaped = self.state.load()["tasks"][task["id"]]
-        self.assertEqual(reshaped["shape_history"][-1]["from"], "small")
-        # It skipped its gates as small; standard owes them before approval.
+        # It skipped its gates as small; standard still owes them before approval.
         with self.assertRaisesRegex(SafetyError, "requirement and solution gates are owed.*helm gate propose"):
             self.coordinator.approve_task(task["id"], "ok")
         for gate_type in ("requirement", "solution"):

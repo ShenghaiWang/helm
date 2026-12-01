@@ -286,8 +286,15 @@ class HelmTestCase(unittest.TestCase):
         reviewer has APPROVED its exact tip, so a test that exercises a push
         gives it one -- the same record `helm review` leaves: a reviewer task
         linked by `reviews` and pinned to the tip it was created against, and
-        its result, which is recorded against that pinned tip.
+        its result, which is recorded against that pinned tip. Like `helm
+        review`, it first records the shape check for that tip.
         """
+        live = self.state.load()["tasks"].get(task["id"]) or task
+        if live.get("workspace") and live.get("branch") and Path(live["workspace"]).is_dir():
+            workspace = Path(live["workspace"])
+            tip = self._run_git(workspace, "rev-parse", f"refs/heads/{live['branch']}")
+            numstat = self._run_git(workspace, "diff", "--numstat", f"{live['base_branch']}...{tip}")
+            self.coordinator.record_shape_check(task["id"], numstat, tip)
         review = self.coordinator.create_task(
             task["project_id"], "review it", role="reviewer", reviews=task["id"],
             read_only=True,

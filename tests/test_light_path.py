@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import subprocess
 import sys
+from pathlib import Path
 from unittest import mock
 
 from helm import cli
@@ -222,3 +224,81 @@ class LightPathTests(HelmTestCase):
             self.assertNotIn(self.state.load()["tasks"][task["id"]]["status"], ("approved", "merged"))
         self.assertEqual(refusals["small"], refusals["standard"])
         self.assertTrue(all("the human's, held at the Helm root" in text for text in refusals["small"]))
+
+    def _grow(self, task: dict, lines: int = 250) -> None:
+        workspace = Path(task["workspace"])
+        (workspace / "grown.txt").write_text("".join(f"line {n}\n" for n in range(lines)), encoding="utf-8")
+        subprocess.run(["git", "-C", str(workspace), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(workspace), "commit", "-qm", "grown"], check=True)
+
+    def test_a_review_that_finds_a_small_task_grew_re_shapes_it_and_owes_its_gates(self) -> None:
+        project = self._project("lightgrown")
+        _lead_task, lead = self._live_lead(project["id"])
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            task = self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+        worker = self.coordinator.prepare_external_worker(
+            task["id"], [sys.executable, "-c", ""], execution="external"
+        )
+        self._grow(task, 500)
+        self.coordinator.record_worker_message(worker["id"], "result", "done; suite green")
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            self.pass_review(task)
+        grown = self.state.load()["tasks"][task["id"]]
+        self.assertEqual(grown["shape"], "standard")
+        self.assertEqual(grown["shape_history"][-1]["reason"], "shape check")
+        self.assertEqual(grown["gate_waiver"]["voided_by_shape"], "standard")
+        with self.assertRaisesRegex(SafetyError, rf"skipped the requirement/solution gates.*helm gate decide {task['id']}"):
+            self.coordinator.approve_task(task["id"], "reviewed")
+        for gate_type in ("requirement", "solution"):
+            self.coordinator.propose_gate(task["id"], gate_type, f"{gate_type}: the grown change")
+            self.coordinator.decide_gate(task["id"], gate_type, confirm=True, skip=False)
+        self.assertEqual(self.coordinator.approve_task(task["id"], "gated now")["status"], "approved")
+
+    def test_a_small_task_whose_check_for_this_tip_mismatches_is_not_approved(self) -> None:
+        project = self._project("lightmismatch")
+        task, _worker = self._worked(project["id"], "small", finish=False)
+        self._grow(task)
+        self.pass_review(task)
+        for gate_type in ("requirement", "solution"):
+            self.coordinator.propose_gate(task["id"], gate_type, f"{gate_type}: X")
+            self.coordinator.decide_gate(task["id"], gate_type, confirm=True, skip=False)
+        self.coordinator.reshape_task(task["id"], "small", reason="the root says small")
+        self.coordinator.record_worker_message(_worker["id"], "result", "done; suite green")
+        with self.assertRaisesRegex(SafetyError, rf"not a small change.*helm task shape {task['id']}.*helm gate decide"):
+            self.coordinator.approve_task(task["id"], "ok")
+
+    def test_a_small_task_needs_a_shape_check_for_the_tip_it_approves(self) -> None:
+        project = self._project("lightfresh")
+        task, _worker = self._worked(project["id"], "small")
+        self.pass_review(task)
+        data = self.state.load()
+        data["tasks"][task["id"]]["shape_check"]["tip"] = "0" * 40
+        self.state.save(data)
+        with self.assertRaisesRegex(SafetyError, rf"no shape check for this tip.*helm review {task['id']}"):
+            self.coordinator.approve_task(task["id"], "ok")
+        data = self.state.load()
+        del data["tasks"][task["id"]]["shape_check"]
+        self.state.save(data)
+        with self.assertRaisesRegex(SafetyError, "no shape check for this tip"):
+            self.coordinator.approve_task(task["id"], "ok")
+
+    def test_raising_an_approved_small_task_makes_merge_refuse_until_its_gates_are_decided(self) -> None:
+        project = self._project("lightmerge")
+        task, _worker = self._worked(project["id"], "small")
+        self.pass_review(task)
+        self.assertEqual(self.coordinator.approve_task(task["id"], "reviewed")["status"], "approved")
+        self.coordinator.reshape_task(task["id"], "standard", reason="it reaches config after all")
+        with self.assertRaisesRegex(SafetyError, "skipped the requirement/solution gates"):
+            self.coordinator.merge_task(task["id"])
+        self.assertEqual(self.state.load()["tasks"][task["id"]]["status"], "approved")
+
+    def test_a_project_that_declines_review_gets_no_gate_waiver(self) -> None:
+        project = self._project("lightdeclined")
+        data = self.state.load()
+        data["projects"][project["id"]]["review"] = False
+        self.state.save(data)
+        _lead_task, lead = self._live_lead(project["id"])
+        with mock.patch.dict(os.environ, {"HELM_WORKER_ID": lead["id"]}):
+            with self.assertRaisesRegex(HelmError, "requirement gate has not been proposed"):
+                self.coordinator.create_task(project["id"], "swap the icon", shape="small")
+        self.assertIsNone(self.coordinator.create_task(project["id"], "swap the icon", shape="small")["gate_waiver"])

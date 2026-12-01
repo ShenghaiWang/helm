@@ -3189,19 +3189,32 @@ class HerdrAdapter:
             numstat = _git(Path(workspace), "diff", "--numstat", f"{review_base}...{review_tip or branch}", check=False)
         except (OSError, HelmError):
             return ""
-        check = shape_check(task, numstat)
-        with contextlib.suppress(HelmError, OSError):
-            with self.coordinator.store.locked() as data:
-                live = data["tasks"].get(task["id"])
-                if live is not None:
-                    live["shape_check"] = check
+        # A failed record leaves no check for this tip, which approval of
+        # small work refuses, so the fallback only words the brief.
+        try:
+            check = self.coordinator.record_shape_check(task["id"], numstat, review_tip)
+        except (HelmError, OSError):
+            check = shape_check(task, numstat)
         if not check["findings"]:
-            return ""
+            if check["shape"] != "small":
+                return ""
+            return (
+                "\n\nSHAPE: this task is shaped small, so its gates and review were sized "
+                "for small work. The size and path check found nothing, but it cannot see "
+                "substance: if this is standard or critical work (new behavior, a changed "
+                "contract, correctness a reader cannot see), say so as a finding naming the "
+                "shape it should be, and return CHANGES-REQUESTED."
+            )
         lines = "\n".join(f"- {finding}" for finding in check["findings"])
         advice = (
             f" Read it as {check['suggested']} work, whatever the brief says."
             if check.get("suggested") else ""
         )
+        if check.get("reshaped_to"):
+            advice += (
+                f" Helm has re-shaped the task to {check['reshaped_to']}, so the gates it "
+                "skipped as small are owed before approval."
+            )
         return (
             f"\n\nSHAPE CHECK: this task is shaped {check['shape']}, but its diff says otherwise:\n"
             f"{lines}\n{advice}"

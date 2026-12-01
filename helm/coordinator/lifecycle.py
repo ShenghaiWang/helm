@@ -60,6 +60,7 @@ from ..values import (
     _validate_ticket_id,
     new_id,
     now,
+    shape_check,
     task_branch_name,
 )
 
@@ -468,16 +469,38 @@ class LifecycleMixin:
                     f"{previous}, and a smaller shape owes fewer checks. Raise it, or report "
                     "why it should be smaller and let the root decide."
                 )
-            waiver = task.get("gate_waiver")
-            if waiver and shape != "small" and not waiver.get("voided_at"):
-                task["gate_waiver"] = {**waiver, "voided_at": now(), "voided_by_shape": shape}
-            task.setdefault("shape_history", []).append({
-                "from": previous, "to": shape, "reason": _safe_text(reason).strip(), "at": now(),
-            })
-            task["shape"] = shape
-            if reason:
-                task["shape_reason"] = _safe_text(reason).strip()
+            self._reshape_locked(task, shape, reason)
             return dict(task)
+
+    @staticmethod
+    def _reshape_locked(task: dict[str, Any], shape: str, reason: str) -> None:
+        previous = task.get("shape") or "standard"
+        waiver = task.get("gate_waiver")
+        if waiver and shape != "small" and not waiver.get("voided_at"):
+            task["gate_waiver"] = {**waiver, "voided_at": now(), "voided_by_shape": shape}
+        task.setdefault("shape_history", []).append({
+            "from": previous, "to": shape, "reason": _safe_text(reason).strip(), "at": now(),
+        })
+        task["shape"] = shape
+        if reason:
+            task["shape_reason"] = _safe_text(reason).strip()
+
+    def record_shape_check(self, task_id: str, numstat: str, tip: str | None) -> dict[str, Any]:
+        """Record a review's shape check for one tip, raising a small task the diff outgrew.
+
+        `small` is the word that waived the gate pair, so a diff that is not
+        small cannot stay small on the record until somebody notices: the
+        check raises it itself, which voids the waiver and makes the skipped
+        gates owed before approval, push or a further state-changing round.
+        """
+        with self.store.locked() as data:
+            task = self._task(data, task_id)
+            check = {**shape_check(task, numstat), "tip": tip}
+            if check["shape"] == "small" and check["suggested"] is not None:
+                self._reshape_locked(task, check["suggested"], "shape check")
+                check["reshaped_to"] = check["suggested"]
+            task["shape_check"] = check
+            return dict(check)
 
     @staticmethod
     def _open_task_for_ticket(
@@ -707,7 +730,10 @@ class LifecycleMixin:
                 # (`helm run`, `helm task create`, or a test's direct call)
                 # is not gated behind its own confirmation.
                 # A lead's small task takes the light path below instead.
-                if role == "worker" and not read_only and self.caller_role() == "foreman" and shape != "small":
+                # A project that declined review would get neither, so its
+                # small work is gated like any other.
+                light = shape == "small" and self._project_wants_review(project)
+                if role == "worker" and not read_only and self.caller_role() == "foreman" and not light:
                     self._require_gates_confirmed(data, project_id)
                 # A project that has declined review declines it for every
                 # caller. This sits in creation, not in the review command,
@@ -829,7 +855,7 @@ class LifecycleMixin:
                             whole_brief, spill=self.store.directory / "briefs" / f"{task_id}.md"
                         )
                     caller = self.caller_identity()
-                    if role == "worker" and not read_only and caller["role"] == "foreman" and shape != "small":
+                    if role == "worker" and not read_only and caller["role"] == "foreman" and not light:
                         # The authoritative check-and-consume: phase 1 above
                         # already fast-failed on an unsettled or already-spent
                         # pair before paying for a network fetch, but only
@@ -852,9 +878,9 @@ class LifecycleMixin:
                     gate_waiver = None
                     if role == "worker" and not read_only and caller["role"] == "root":
                         spent = self._consume_gates_if_settled(data, project_id, task_id)
-                        if not spent and shape == "small":
+                        if not spent and light:
                             gate_waiver = {"reason": "shape", "shape": "small", "by": "root", "at": now()}
-                    elif role == "worker" and not read_only and caller["role"] == "foreman" and shape == "small":
+                    elif role == "worker" and not read_only and caller["role"] == "foreman" and light:
                         gate_waiver = {"reason": "shape", "shape": "small", "by": caller["worker_id"], "at": now()}
                     if role in WORKTREELESS_ROLES:
                         # These roles drive or read; they never edit. Handing

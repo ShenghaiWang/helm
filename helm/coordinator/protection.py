@@ -1983,19 +1983,28 @@ class ProtectionMixin:
             workspace = self._verify_workspace_record(data, project, task)
             if not self._workspace_clean(workspace):
                 raise SafetyError("approval requires a clean reviewed worker workspace")
-            check = task.get("shape_check") or {}
-            if task.get("shape") == "small" and check.get("suggested") == "critical":
-                raise SafetyError(
-                    "task is shaped small, but its review found "
-                    f"{'; '.join(check.get('findings') or [])[:300]}. Re-shape it before approving: "
-                    f"helm task shape {task_id} critical --reason '...' (or standard, if the finding is wrong)"
-                )
             if task.get("shape") == "small" or task.get("gate_waiver"):
                 # Small work skips the gates and the lead, never the review:
                 # with no lead running the loop, this is where it is held.
-                refusal = self._review_refusal(data, task, self._branch_tip(data, task), "approval")
+                tip = self._branch_tip(data, task)
+                refusal = self._review_refusal(data, task, tip, "approval")
                 if refusal is not None:
                     raise SafetyError(refusal)
+                check = task.get("shape_check") or {}
+                if self._project_wants_review(project) and (not check or check.get("tip") != tip):
+                    raise SafetyError(
+                        f"task {task_id} skipped its gates as small, and there is no shape check "
+                        f"for this tip ({tip}); run helm review {task_id}"
+                    )
+                if task.get("shape") == "small" and check.get("mismatch"):
+                    suggested = check.get("suggested") or "standard"
+                    raise SafetyError(
+                        f"task {task_id} is shaped small, but its review found "
+                        f"{'; '.join(check.get('findings') or [])[:300]}. Re-shape it and decide the "
+                        f"gates it skipped before approving: helm task shape {task_id} {suggested} "
+                        f"--reason '...', then helm gate propose {task_id} --type <requirement|solution> "
+                        f"--text '...' and helm gate decide {task_id} --type <requirement|solution> --confirm|--skip"
+                    )
             policy = shape_policy(task)
             shape = _safe_text(task.get("shape") or "standard")
             required = bool(policy.get("evidence_required")) or (
@@ -2397,6 +2406,9 @@ class ProtectionMixin:
                 raise SafetyError("PR delivery has no merge automation in v1; merge it through the approved external flow")
             if task["status"] != "approved" or not task.get("approval"):
                 raise SafetyError("merge requires an explicit helm task approve command")
+            waived = self._gate_waiver_refusal(task)
+            if waived is not None:
+                raise SafetyError(waived)
             self._require_terminal_worker(data, task, "merge", require_completed=True)
             workspace = self._verify_workspace_record(data, project, task)
             self._settle_pending_rebase(data, project, task, workspace)
