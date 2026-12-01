@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import re
+import shlex
 import time
 from typing import Any
 
@@ -553,7 +554,16 @@ class ForemenMixin:
         data = self.store.load()
         project = self._project(data, project_id)
         status = self.project_status(project_id)
+        # `helm` is not on an agent's PATH, so every bare `helm ...` the rules
+        # name failed with "command not found" until the lead guessed the
+        # invocation. Said first, so no cut can take it.
+        invocation = (
+            "`helm` in everything below means this exact command; it is not on "
+            f"your PATH, so run it as:\n  {shlex.join(self._helm_command())} <arguments>"
+        )
         lines = [
+            invocation,
+            "",
             FOREMAN_RULES,
             "",
             f"PROJECT: {project.get('name')} ({project_id})",
@@ -581,7 +591,7 @@ class ForemenMixin:
             block = "\n".join(f"- [{entry['at'][:10]}] {entry['text']}" for entry in pending)
             # The role document comes first, so a long request is what the
             # brief limit cut. Kept whole in a file instead, and pointed at.
-            room = SAFE_TEXT_LIMIT - len(FOREMAN_RULES) - self._FOREMAN_STATE_RESERVE
+            room = SAFE_TEXT_LIMIT - len(invocation) - len(FOREMAN_RULES) - self._FOREMAN_STATE_RESERVE
             if len(block) > room:
                 digest = hashlib.sha256(block.encode("utf-8")).hexdigest()[:12]
                 spill = self.store.directory / "briefs" / f"requests-{project_id}-{digest}.md"

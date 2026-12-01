@@ -361,6 +361,24 @@ class RootDriverTests(HelmTestCase):
         self.assertEqual(self.coordinator.stand_down_idle_foreman(project["id"])["id"], leads[0][1]["id"])
         self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
 
+    def test_a_leads_brief_says_how_to_run_helm(self) -> None:
+        """`helm` is not on an agent's PATH; every bare `helm` it was told to run failed."""
+        import shlex
+        import subprocess
+
+        project = self._project("invoked")
+        lead = self.coordinator.create_foreman_task(project["id"])
+        first_lines = lead["brief"].splitlines()[:2]
+        self.assertIn("`helm` in everything below means this exact command", first_lines[0])
+        advertised = first_lines[1].strip().removesuffix(" <arguments>")
+        self.assertEqual(advertised, shlex.join(self.coordinator._helm_command()))
+        ran = subprocess.run(
+            [*shlex.split(advertised), "--help"],
+            cwd=self.temp.name, env={"PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+
     def test_a_lead_standing_down_hands_its_work_to_the_root(self) -> None:
         project, lead, task = self._lead_with_task("stooddown")
         with self.coordinator.store.locked() as data:
