@@ -949,11 +949,15 @@ class ProtectionMixin:
 
         Nothing in code checked for a review before a push: a lead could ask,
         the commander could release, and the branch reached the remote with no
-        independent reader. The shape already says whether a review is owed
-        (`small` is exempt), and a project that declined review declines it
-        here too. The review must cover the tip being sent -- an approval of an
-        earlier commit says nothing about the ones added since.
+        independent reader. Every shape owes one, and a project that declined
+        review declines it here too. The review must cover the tip being sent
+        -- an approval of an earlier commit says nothing about the ones added
+        since. A task that skipped its gates as small and has been re-shaped
+        owes those gates first.
         """
+        waived = self._gate_waiver_refusal(task)
+        if waived is not None:
+            return waived
         if not shape_policy(task).get("review_required"):
             return None
         project = data.get("projects", {}).get(task.get("project_id"))
@@ -975,6 +979,33 @@ class ProtectionMixin:
             f"task {task['id']} is shaped {task.get('shape') or 'standard'}, so its "
             f"branch needs an independent APPROVED review of tip {shown} before a "
             f"{action}; {missing}. Run: helm review {task['id']}"
+        )
+
+    @staticmethod
+    def _gate_waiver_refusal(task: dict[str, Any]) -> str | None:
+        """Why a task that skipped its gates as small may not be delivered now, or None.
+
+        The root's small task skips the requirement/solution pair on the
+        strength of its shape. A re-shape away from small says that premise
+        was wrong, so the pair it skipped is owed on the task itself, and a
+        later re-shape back to small does not discharge it.
+        """
+        waiver = task.get("gate_waiver")
+        if not waiver or ((task.get("shape") or "standard") == "small" and not waiver.get("voided_at")):
+            return None
+        gates = task.get("gates") or {}
+        owed = [
+            gate_type for gate_type in ("requirement", "solution")
+            if not ((gates.get(gate_type) or {}).get("confirmed_at") or (gates.get(gate_type) or {}).get("skipped"))
+        ]
+        if not owed:
+            return None
+        return (
+            f"task {task['id']} skipped the requirement/solution gates because it was "
+            f"shaped small, and it is now shaped {task.get('shape')}; the {' and '.join(owed)} "
+            f"gate{'s are' if len(owed) > 1 else ' is'} owed before it is delivered: "
+            f"helm gate propose {task['id']} --type <requirement|solution> --text '...', "
+            f"then helm gate decide {task['id']} --type <requirement|solution> --confirm|--skip"
         )
 
     #: Protected actions that send a branch somewhere. From a role with no
@@ -1952,13 +1983,28 @@ class ProtectionMixin:
             workspace = self._verify_workspace_record(data, project, task)
             if not self._workspace_clean(workspace):
                 raise SafetyError("approval requires a clean reviewed worker workspace")
-            check = task.get("shape_check") or {}
-            if task.get("shape") == "small" and check.get("suggested") == "critical":
-                raise SafetyError(
-                    "task is shaped small, but its review found "
-                    f"{'; '.join(check.get('findings') or [])[:300]}. Re-shape it before approving: "
-                    f"helm task shape {task_id} critical --reason '...' (or standard, if the finding is wrong)"
-                )
+            if task.get("shape") == "small" or task.get("gate_waiver"):
+                # Small work skips the gates and the lead, never the review:
+                # with no lead running the loop, this is where it is held.
+                tip = self._branch_tip(data, task)
+                refusal = self._review_refusal(data, task, tip, "approval")
+                if refusal is not None:
+                    raise SafetyError(refusal)
+                check = task.get("shape_check") or {}
+                if self._project_wants_review(project) and (not check or check.get("tip") != tip):
+                    raise SafetyError(
+                        f"task {task_id} skipped its gates as small, and there is no shape check "
+                        f"for this tip ({tip}); run helm review {task_id}"
+                    )
+                if task.get("shape") == "small" and check.get("mismatch"):
+                    suggested = check.get("suggested") or "standard"
+                    raise SafetyError(
+                        f"task {task_id} is shaped small, but its review found "
+                        f"{'; '.join(check.get('findings') or [])[:300]}. Re-shape it and decide the "
+                        f"gates it skipped before approving: helm task shape {task_id} {suggested} "
+                        f"--reason '...', then helm gate propose {task_id} --type <requirement|solution> "
+                        f"--text '...' and helm gate decide {task_id} --type <requirement|solution> --confirm|--skip"
+                    )
             policy = shape_policy(task)
             shape = _safe_text(task.get("shape") or "standard")
             required = bool(policy.get("evidence_required")) or (
@@ -2360,6 +2406,9 @@ class ProtectionMixin:
                 raise SafetyError("PR delivery has no merge automation in v1; merge it through the approved external flow")
             if task["status"] != "approved" or not task.get("approval"):
                 raise SafetyError("merge requires an explicit helm task approve command")
+            waived = self._gate_waiver_refusal(task)
+            if waived is not None:
+                raise SafetyError(waived)
             self._require_terminal_worker(data, task, "merge", require_completed=True)
             workspace = self._verify_workspace_record(data, project, task)
             self._settle_pending_rebase(data, project, task, workspace)

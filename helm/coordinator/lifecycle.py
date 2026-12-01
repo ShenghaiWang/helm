@@ -42,6 +42,7 @@ from ..values import (
     DELIVERY_POLICIES,
     GATE_TYPES,
     TASK_ROLES,
+    TASK_SHAPES,
     WORKTREELESS_ROLES,
     _ROLE_DIRECTORY,
     _color_for,
@@ -59,6 +60,7 @@ from ..values import (
     _validate_ticket_id,
     new_id,
     now,
+    shape_check,
     task_branch_name,
 )
 
@@ -450,18 +452,55 @@ class LifecycleMixin:
         A review's shape check can say the foreman's word was wrong; this is
         how it is put right before approval, and the history is kept so a
         re-shape to `small` after a critical finding is visible for what it is.
+
+        Only the root lowers a shape: a smaller shape owes less review and, at
+        creation, no gates, so an agent lowering its own would be waiving its
+        own checks. Any caller may raise one. A gate waiver is voided for good
+        the first time its task leaves small; coming back does not restore it.
         """
         shape = _validate_shape(shape, "task")
+        role = self.caller_role()
         with self.store.locked() as data:
             task = self._task(data, task_id)
             previous = task.get("shape") or "standard"
-            task.setdefault("shape_history", []).append({
-                "from": previous, "to": shape, "reason": _safe_text(reason).strip(), "at": now(),
-            })
-            task["shape"] = shape
-            if reason:
-                task["shape_reason"] = _safe_text(reason).strip()
+            if role != "root" and TASK_SHAPES.index(shape) < TASK_SHAPES.index(previous):
+                raise SafetyError(
+                    f"only the commander lowers a task's shape; task {task_id} is shaped "
+                    f"{previous}, and a smaller shape owes fewer checks. Raise it, or report "
+                    "why it should be smaller and let the root decide."
+                )
+            self._reshape_locked(task, shape, reason)
             return dict(task)
+
+    @staticmethod
+    def _reshape_locked(task: dict[str, Any], shape: str, reason: str) -> None:
+        previous = task.get("shape") or "standard"
+        waiver = task.get("gate_waiver")
+        if waiver and shape != "small" and not waiver.get("voided_at"):
+            task["gate_waiver"] = {**waiver, "voided_at": now(), "voided_by_shape": shape}
+        task.setdefault("shape_history", []).append({
+            "from": previous, "to": shape, "reason": _safe_text(reason).strip(), "at": now(),
+        })
+        task["shape"] = shape
+        if reason:
+            task["shape_reason"] = _safe_text(reason).strip()
+
+    def record_shape_check(self, task_id: str, numstat: str, tip: str | None) -> dict[str, Any]:
+        """Record a review's shape check for one tip, raising a small task the diff outgrew.
+
+        `small` is the word that waived the gate pair, so a diff that is not
+        small cannot stay small on the record until somebody notices: the
+        check raises it itself, which voids the waiver and makes the skipped
+        gates owed before approval, push or a further state-changing round.
+        """
+        with self.store.locked() as data:
+            task = self._task(data, task_id)
+            check = {**shape_check(task, numstat), "tip": tip}
+            if check["shape"] == "small" and check["suggested"] is not None:
+                self._reshape_locked(task, check["suggested"], "shape check")
+                check["reshaped_to"] = check["suggested"]
+            task["shape_check"] = check
+            return dict(check)
 
     @staticmethod
     def _open_task_for_ticket(
@@ -690,7 +729,11 @@ class LifecycleMixin:
                 # in `_authority_refusal` -- so root creating a task directly
                 # (`helm run`, `helm task create`, or a test's direct call)
                 # is not gated behind its own confirmation.
-                if role == "worker" and not read_only and self.caller_role() == "foreman":
+                # A lead's small task takes the light path below instead.
+                # A project that declined review would get neither, so its
+                # small work is gated like any other.
+                light = shape == "small" and self._project_wants_review(project)
+                if role == "worker" and not read_only and self.caller_role() == "foreman" and not light:
                     self._require_gates_confirmed(data, project_id)
                 # A project that has declined review declines it for every
                 # caller. This sits in creation, not in the review command,
@@ -811,7 +854,8 @@ class LifecycleMixin:
                         brief, brief_cut = _bounded_brief(
                             whole_brief, spill=self.store.directory / "briefs" / f"{task_id}.md"
                         )
-                    if role == "worker" and not read_only and self.caller_role() == "foreman":
+                    caller = self.caller_identity()
+                    if role == "worker" and not read_only and caller["role"] == "foreman" and not light:
                         # The authoritative check-and-consume: phase 1 above
                         # already fast-failed on an unsettled or already-spent
                         # pair before paying for a network fetch, but only
@@ -826,8 +870,18 @@ class LifecycleMixin:
                         self._require_gates_confirmed(
                             data, project_id, consume_for_task_id=task_id
                         )
-                    elif role == "worker" and not read_only and self.caller_role() == "root":
-                        self._consume_gates_if_settled(data, project_id, task_id)
+                    # The light path: a small task needs no gate pair, and
+                    # the root's needs no lead either. Kept on the record
+                    # because a re-shape away from small voids it; see
+                    # `_gate_waiver_refusal`. A lead's small task neither
+                    # needs nor spends its pair.
+                    gate_waiver = None
+                    if role == "worker" and not read_only and caller["role"] == "root":
+                        spent = self._consume_gates_if_settled(data, project_id, task_id)
+                        if not spent and light:
+                            gate_waiver = {"reason": "shape", "shape": "small", "by": "root", "at": now()}
+                    elif role == "worker" and not read_only and caller["role"] == "foreman" and light:
+                        gate_waiver = {"reason": "shape", "shape": "small", "by": caller["worker_id"], "at": now()}
                     if role in WORKTREELESS_ROLES:
                         # These roles drive or read; they never edit. Handing
                         # one a checkout and a task branch invites it to do
@@ -954,6 +1008,7 @@ class LifecycleMixin:
                         #: effort floor, evidence gate; see `SHAPE_POLICY`.
                         "shape": shape,
                         "shape_reason": _safe_text(shape_reason).strip() if shape_reason else "",
+                        "gate_waiver": gate_waiver,
                         # Tasks this one waits on. Helm launches it only once
                         # every one is delivered, because its worktree is cut
                         # from the base branch and cannot build on work that

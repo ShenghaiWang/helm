@@ -2069,8 +2069,11 @@ class NoBranchLeavesUnreviewedTests(HelmTestCase):
         with self.assertRaisesRegex(SafetyError, r"do not act: .*helm review"):
             self.coordinator.start_authorized_action(worker["id"])
 
-    def test_small_shapes_and_projects_that_declined_review_are_exempt(self) -> None:
+    def test_only_projects_that_declined_review_are_exempt_and_small_is_not(self) -> None:
         root, project, task, worker = self._task_with_work("tiny", shape="small")
+        with self.assertRaisesRegex(SafetyError, rf"shaped small.*no review has been run.*helm review {task['id']}"):
+            self._ask(worker)
+        self.pass_review(task)
         self.assertEqual(self._ask(worker)["status"], "approval-needed")
         root, project, task, worker = self._task_with_work("declined", review=False)
         self.assertEqual(self._ask(worker)["status"], "approval-needed")

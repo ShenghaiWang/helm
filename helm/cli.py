@@ -1403,6 +1403,13 @@ def _print_inspect(report: dict[str, Any]) -> None:
         print(f"  approval: {_json(task['approval'])}")
     if task.get("read_only"):
         print("  read-only: exempt from the requirement/solution gates")
+    if task.get("gate_waiver"):
+        waiver = task["gate_waiver"]
+        print(
+            f"  gates skipped: created by {'the root' if waiver.get('by') == 'root' else 'lead ' + str(waiver.get('by'))} "
+            f"shaped {waiver.get('shape')} at {waiver.get('at')}; a re-shape away from small makes the pair owed before delivery"
+            + (f" (voided: re-shaped {waiver.get('voided_by_shape')} at {waiver.get('voided_at')})" if waiver.get("voided_at") else "")
+        )
     gates = task.get("gates") or {}
     if any(gates.values()):
         print("  gates:")

@@ -33,6 +33,14 @@ class GatesMixin:
         """
         data = data if data is not None else self.store.load()
         task = data.get("tasks", {}).get(task_id) or {}
+        if task.get("gate_waiver"):
+            own = task.get("gates") or {}
+            return {
+                gate_type: str(own[gate_type]["text"])
+                for gate_type in ("requirement", "solution")
+                if (own.get(gate_type) or {}).get("confirmed_at")
+                and not own[gate_type].get("skipped") and own[gate_type].get("text")
+            }
         for candidate in data.get("tasks", {}).values():
             if candidate.get("role") != "foreman" or candidate.get("project_id") != task.get("project_id"):
                 continue
@@ -356,30 +364,32 @@ class GatesMixin:
 
     def _consume_gates_if_settled(
         self, data: dict[str, Any], project_id: str, task_id: str
-    ) -> None:
+    ) -> bool:
         """Spend a live confirmed pair on root's own task, when one exists.
 
         Root is never gated, but a confirmed pair left unspent after root's
         launch is a second green light: the foreman reads it and spawns a
         duplicate worker for the same change. Binding it to root's task makes
         the foreman's later create refuse instead. No foreman or no settled
-        pair means nothing to spend, and nothing is required.
+        pair means nothing to spend, and nothing is required. True when a
+        pair was spent on the task.
         """
         foreman_task = self._live_foreman_task_in(data, project_id)
         if foreman_task is None:
-            return
+            return False
         gates = dict(foreman_task.get("gates") or {})
         if gates.get("bound_task_id") is not None:
-            return
+            return False
         for gate_type in GATE_TYPES:
             gate = gates.get(gate_type)
             if gate is None:
-                return
+                return False
             if gate.get("confirmed_at") is None and not gate.get("skipped"):
-                return
+                return False
         gates["bound_task_id"] = task_id
         gates["bound_at"] = now()
         foreman_task["gates"] = gates
+        return True
 
     def propose_gate(self, task_id: str, gate_type: str, text: str) -> dict[str, Any]:
         """Record a foreman's requirement or solution proposal for the commander.
@@ -402,8 +412,11 @@ class GatesMixin:
         identity = self.caller_identity()
         with self.store.locked() as data:
             task = self._task(data, task_id)
-            if task.get("role") != "foreman":
-                raise HelmError("only a project's foreman task carries confirmation gates")
+            if task.get("role") != "foreman" and not task.get("gate_waiver"):
+                raise HelmError(
+                    "only a project's foreman task, or a task that skipped its gates "
+                    "because it was shaped small, carries confirmation gates"
+                )
             if identity["role"] != "root":
                 # Strict project isolation: a foreman proposes gates only for
                 # the one project it drives. Without this, a foreman task's
@@ -559,8 +572,11 @@ class GatesMixin:
         self.authority(f"deciding the {gate_type} gate")
         with self.store.locked() as data:
             task = self._task(data, task_id)
-            if task.get("role") != "foreman":
-                raise HelmError("only a project's foreman task carries confirmation gates")
+            if task.get("role") != "foreman" and not task.get("gate_waiver"):
+                raise HelmError(
+                    "only a project's foreman task, or a task that skipped its gates "
+                    "because it was shaped small, carries confirmation gates"
+                )
             gates = dict(task.get("gates") or {})
             gate = gates.get(gate_type)
             if gate is None:
