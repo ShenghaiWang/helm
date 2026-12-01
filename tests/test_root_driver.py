@@ -313,6 +313,54 @@ class RootDriverTests(HelmTestCase):
         self.assertIn(f"- {finished['id']} [completed] ", lead["brief"])
         self.assertNotIn("body body", lead["brief"])
 
+    def test_a_lead_waiting_on_the_commander_does_not_stand_down(self) -> None:
+        """A merge elsewhere in the project stood a lead down on top of its open gate."""
+        project = self._project("waiting")
+        lead_task = self.coordinator.create_foreman_task(project["id"])
+        lead = self.coordinator.prepare_external_worker(lead_task["id"], [sys.executable, "-c", ""])
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["pid"] = None
+
+        def decide(kind: str) -> None:
+            self.coordinator.decide_gate(lead_task["id"], kind, confirm=True, skip=False)
+
+        with mock.patch.dict("os.environ", {"HELM_WORKER_ID": lead["id"]}):
+            self.coordinator.propose_gate(lead_task["id"], "requirement", "goal: a; Done means: X; Out of scope: Y")
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        decide("requirement")
+        with mock.patch.dict("os.environ", {"HELM_WORKER_ID": lead["id"]}):
+            self.coordinator.propose_gate(lead_task["id"], "solution", "approach: one; verification: tests")
+        decide("solution")
+        # Decided but not yet spent on a task: the lead's next move is the launch.
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        with self.coordinator.store.locked() as data:
+            data["tasks"][lead_task["id"]]["gates"]["bound_task_id"] = "t-spent"
+        self.coordinator.record_worker_message(lead["id"], "question", "which of two?")
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        self.coordinator.record_worker_message(lead["id"], "answer", "the first")
+        self.coordinator.record_worker_message(lead["id"], "status", "on it")
+        self.coordinator.record_worker_message(lead["id"], "answer", "now this request too")
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        self.coordinator.record_worker_message(lead["id"], "status", "done with both")
+        self.assertEqual(self.coordinator.stand_down_idle_foreman(project["id"])["id"], lead["id"])
+
+    def test_standing_down_picks_the_idle_lead_not_the_waiting_one(self) -> None:
+        project = self._project("twoleads")
+        leads = []
+        for ticket in ("TICKET-1", "TICKET-2"):
+            lead_task = self.coordinator.create_foreman_task(project["id"], ticket=ticket)
+            lead = self.coordinator.prepare_external_worker(lead_task["id"], [sys.executable, "-c", ""])
+            leads.append((lead_task, lead))
+        with self.coordinator.store.locked() as data:
+            for _, lead in leads:
+                data["workers"][lead["id"]]["pid"] = None
+            data["workers"][leads[0][1]["id"]]["started_at"] = "2000-01-01T00:00:00Z"
+        waiting_task, waiting = leads[1]
+        with mock.patch.dict("os.environ", {"HELM_WORKER_ID": waiting["id"]}):
+            self.coordinator.propose_gate(waiting_task["id"], "requirement", "goal: a; Done means: X; Out of scope: Y")
+        self.assertEqual(self.coordinator.stand_down_idle_foreman(project["id"])["id"], leads[0][1]["id"])
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+
     def test_a_lead_standing_down_hands_its_work_to_the_root(self) -> None:
         project, lead, task = self._lead_with_task("stooddown")
         with self.coordinator.store.locked() as data:

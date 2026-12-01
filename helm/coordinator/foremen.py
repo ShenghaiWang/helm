@@ -708,6 +708,43 @@ class ForemenMixin:
                 return dict(worker)
         return None
 
+    def lead_awaits_commander(self, data: dict[str, Any], lead_task: dict[str, Any]) -> str:
+        """What this lead is waiting on the root for, or "" when nothing.
+
+        A proposed gate not yet decided, a decided pair not yet spent on a
+        task, a routed request it has not answered, or a question of its own
+        nobody has answered: each is the lead correctly idle on a human.
+        """
+        gates = lead_task.get("gates") or {}
+        decided = 0
+        for kind in ("requirement", "solution"):
+            gate = gates.get(kind)
+            if not gate:
+                continue
+            if gate.get("confirmed_at") is None and not gate.get("skipped"):
+                return f"its {kind} gate is waiting on your decision"
+            decided += 1
+        if decided == 2 and gates.get("bound_task_id") is None:
+            return "its confirmed gates are not spent on a task yet"
+        pending = self.pending_foreman_requests(str(lead_task.get("project_id") or ""), data=data)
+        if any(entry.get("task_id") == lead_task.get("id") for entry in pending):
+            return "a request routed to it is unanswered"
+        sessions = {
+            worker_id for worker_id, worker in data.get("workers", {}).items()
+            if worker.get("task_id") == lead_task.get("id")
+        }
+        asked_at = answered_at = -1
+        for index, message in enumerate(data.get("messages", [])):
+            if message.get("worker_id") not in sessions:
+                continue
+            if message.get("kind") == "question":
+                asked_at = index
+            elif message.get("kind") == self.ANSWER_MESSAGE_KIND:
+                answered_at = index
+        if asked_at > answered_at:
+            return "its question is unanswered"
+        return ""
+
     def stand_down_idle_foreman(self, project_id: str) -> dict[str, Any] | None:
         """Let a project's task lead finish once there is nothing left to drive.
 
@@ -738,15 +775,26 @@ class ForemenMixin:
                 continue
             if task.get("status") in self._DRIVEN_TASK_STATES:
                 return None
-        candidate = None
+        leads = []
         for worker in data.get("workers", {}).values():
             if worker.get("project_id") != project_id or worker.get("status") != "running":
                 continue
             if worker.get("task_id") in foreman_tasks:
-                candidate = worker
+                leads.append(worker)
             else:
                 # Something it is driving is still alive; it is not idle.
                 return None
+        # Oldest first, and never one the commander still owes an answer: a
+        # lead stood down on top of an open gate or an unread request left
+        # the decision with nobody to act on it.
+        leads.sort(key=lambda worker: (str(worker.get("started_at") or ""), worker["id"]))
+        candidate = next(
+            (
+                worker for worker in leads
+                if not self.lead_awaits_commander(data, data["tasks"][worker["task_id"]])
+            ),
+            None,
+        )
         if candidate is None:
             return None
         self._terminate_process(candidate.get("pid"))
