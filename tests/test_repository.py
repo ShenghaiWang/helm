@@ -266,7 +266,7 @@ class RepositoryTests(HelmTestCase):
 
     def test_the_delivery_decision_is_documented_where_agents_read_it(self) -> None:
         readme = self._flat(Path("README.md").read_text(encoding="utf-8"))
-        agents = Path("AGENTS.md").read_text(encoding="utf-8")
+        agents = self._flat(Path("AGENTS.md").read_text(encoding="utf-8"))
         for required in (
             "**delivery decision**",
             "no driver is left",
@@ -303,7 +303,7 @@ class RepositoryTests(HelmTestCase):
 
     def test_repository_native_agent_path_requires_no_worker_configuration(self) -> None:
         readme = Path("README.md").read_text(encoding="utf-8")
-        agents = Path("AGENTS.md").read_text(encoding="utf-8")
+        agents = self._flat(Path("AGENTS.md").read_text(encoding="utf-8"))
         native = readme.split("## Optional Helm CLI", 1)[0]
         quickstart = readme.split("## Helm root layout", 1)[0]
 
