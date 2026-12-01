@@ -135,15 +135,26 @@ when the authors run elsewhere and every review should prove its findings.
 
 **Scratch copy.** Proving a finding means writing a repro or a failing test,
 and the author's checkout is not the place for it. So when the method
-applies, Helm adds a detached worktree of the reviewed commit at
-`state/reviews/<task>/scratch` before the reviewer starts. The method line
-names the path. A kept reviewer's next round moves the same checkout to the
-new commit and keeps its untracked files. The checkout is on no branch, so a
-commit the reviewer makes there moves nothing, and the author's branch stays
-out of its reach. It holds tracked files only, with no installed dependencies,
-build outputs or submodules. A run that needs those goes read-only against
-the author's checkout. Helm removes the scratch worktree when the review loop
-ends, however it ends.
+applies, Helm makes a standalone repository at `state/reviews/<task>/scratch`
+and fetches the reviewed commit into it before the reviewer starts. The method
+line names the path. It is not a linked worktree: a worktree shares refs and
+config with the author's repository, so `git update-ref` or `git config`
+there would reach the author's branch and hooks. The scratch has no branch,
+no remote and no worktree registration, so nothing the reviewer does there
+leads back and a plain `git push` has nowhere to go. A kept reviewer's next
+round fetches the new commit into the same repository and keeps its untracked
+files. It holds tracked files only, with no installed dependencies, build
+outputs or submodules. A run that needs those goes read-only against the
+author's checkout. Helm deletes the scratch when the review loop ends. A
+review killed by a signal never reaches that step, so the next review of the
+task starts from a fresh scratch, and `helm task cleanup`, discard and
+archive delete one left behind.
+
+The method is decided by the reviewer's runtime, and a configured profile is
+judged by the runtime it declares (`"runtime": "claude"`), not by its id.
+`helm review` prints `review method: pstack` only when the method reached the
+reviewer. When it was requested and left out, it prints
+`pstack requested, not applied:` with the reason.
 
 The reviewer's authority is unchanged. It edits, stages and commits nothing
 in the author's checkout, its verdict is the same verdict, and

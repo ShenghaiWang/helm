@@ -2061,6 +2061,7 @@ class HerdrAdapter:
         # A scratch checkout of the reviewed commit, made only for a reviewer
         # whose review method runs repros; removed however the loop ends.
         scratch_made = False
+        method_applied: dict[str, Any] | None = None
         try:
             while round_number < rounds_budget:
                 round_number += 1
@@ -2204,11 +2205,19 @@ class HerdrAdapter:
                         # list for.
                         ticket=task.get("ticket"),
                     )
-                    if self.coordinator._working_method(
-                        review_method, choice["agent"], review=True
-                    )["applied"]:
+                    # The runtime the context will judge by: a configured
+                    # profile's declared runtime, not its id.
+                    reviewer_profile = self.coordinator._profile_for_agent_id(
+                        self.coordinator._load_agent_profiles(), choice["agent"], interactive=True
+                    )
+                    method_applied = self.coordinator._working_method(
+                        review_method,
+                        reviewer_profile.get("runtime") or reviewer_profile["id"],
+                        review=True,
+                    )
+                    if method_applied["applied"]:
                         scratch_made = True
-                        scratch = self._review_scratch(task, review_tip)
+                        scratch = self._review_scratch(task, review_tip, fresh=True)
                         if scratch:
                             with self.coordinator.store.locked() as scratch_state:
                                 scratch_state["tasks"][review_task["id"]]["review_scratch"] = scratch
@@ -2229,7 +2238,7 @@ class HerdrAdapter:
                     # reviewer was told to read holds exactly it, and the round is
                     # open on the record, so the verdict is attached to it.
                     review_tip, emptiness, review_episode = kept_round
-                    scratch = self._review_scratch(task, review_tip) if scratch_made else ""
+                    scratch = self._review_scratch(task, review_tip, fresh=False) if scratch_made else ""
                     self.answer_worker(
                         reviewer_worker["id"],
                         f"The author has pushed changes for round {round_number}. Re-read the "
@@ -2419,6 +2428,8 @@ class HerdrAdapter:
             "independence": choice["independence"],
             "reviewer_reason": choice["reason"],
             "review_method": review_method,
+            "review_method_applied": bool(method_applied and method_applied["applied"]),
+            "review_method_note": (method_applied or {}).get("note"),
             "verdict": verdict,
             "rounds": history,
         }
@@ -3500,35 +3511,37 @@ class HerdrAdapter:
             "the review base" if empty else ""
         ), str(opened.get("episode") or "")
 
-    def _review_scratch_path(self, task: dict[str, Any]) -> Path:
-        return self.coordinator.store.directory / "reviews" / task["id"] / "scratch"
-
-    def _review_scratch(self, task: dict[str, Any], review_tip: str) -> str:
-        """A detached checkout of `review_tip` the reviewer may write in, or "".
+    def _review_scratch(self, task: dict[str, Any], review_tip: str, fresh: bool) -> str:
+        """A standalone repository holding `review_tip` the reviewer may write in, or "".
 
         A review method that proves findings by running them needs somewhere
         to put a repro or a failing test, and the author's checkout is not
-        it. Detached, so nothing the reviewer commits there moves any branch;
-        a kept reviewer's next round moves the same checkout to the new tip
-        and keeps its untracked repros.
+        it. Nor is a linked worktree of it: that shares refs and config with
+        the author's repository, so `git update-ref` or `git config` there
+        reaches the author's branch and hooks. This is its own repository
+        with the reviewed commit fetched in: no branch, no remote, nothing
+        that leads back. A kept reviewer's next round (`fresh` false) fetches
+        the new tip into the same repository and keeps its untracked repros.
+        Hooks and fsmonitor stay off for Helm's own commands here, because
+        the reviewer can write this repository's config.
         """
-        path = self._review_scratch_path(task)
+        path = self.coordinator.review_scratch_path(task["id"])
+        if fresh or not (path / ".git").is_dir():
+            self._remove_review_scratch(task)
+        inert = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
         try:
-            if (path / ".git").exists():
-                _git(path, "checkout", "--quiet", "--detach", "--force", review_tip)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _git(Path(task["workspace"]), "worktree", "add", "--quiet", "--detach", str(path), review_tip)
+            if not path.exists():
+                path.mkdir(parents=True)
+                _git(path, "init", "--quiet")
+            _git(path, *inert, "fetch", "--quiet", "--no-tags", task["workspace"], review_tip)
+            _git(path, *inert, "checkout", "--quiet", "--detach", "--force", "FETCH_HEAD")
         except (HelmError, OSError):
             self._remove_review_scratch(task)
             return ""
         return str(path)
 
     def _remove_review_scratch(self, task: dict[str, Any]) -> None:
-        path = self._review_scratch_path(task)
-        if path.exists():
-            _git(Path(task["workspace"]), "worktree", "remove", "--force", str(path), check=False)
-            shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(self.coordinator.review_scratch_path(task["id"]), ignore_errors=True)
 
     def _precomputed_diff(
         self, task: dict[str, Any], review_base: str, review_tip: str | None = None

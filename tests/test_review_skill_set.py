@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -11,7 +14,7 @@ import textwrap
 from pathlib import Path
 from unittest import mock
 
-from helm import preferences
+from helm import cli, preferences
 from helm.core import HelmError
 from helm.herdr import HerdrAdapter
 
@@ -160,28 +163,38 @@ class ReviewMethodEndToEndTests(HelmTestCase):
             ["git", "-C", str(cwd), *argv], check=True, text=True, capture_output=True
         ).stdout.strip()
 
-    def _review(self, method_pref: bool, skill_set: str | None = None) -> tuple[dict, dict, dict, str]:
+    def _task(self, method_pref: bool) -> tuple[dict, str]:
         root = self.repo("calc")
         project = self.coordinator.register_project("Calc", str(root), project_id="calc")
         task = self.coordinator.create_task(project["id"], "add an adder")
-        self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        task["author_worker"] = self.coordinator.prepare_external_worker(
+            task["id"], [sys.executable, "-c", ""]
+        )["id"]
         workspace = Path(task["workspace"])
         (workspace / "calc.py").write_text("def add(a, b):\n    return a - b\n")
         self._git(workspace, "add", "calc.py")
         self._git(workspace, "commit", "-qm", "add an adder")
-        tip = self._git(workspace, "rev-parse", "HEAD")
         if method_pref:
             self.write_preferences(skills={"sets": ["pstack"]}, review={"skill_set": "pstack"})
+        return task, self._git(workspace, "rev-parse", "HEAD")
+
+    def _cycle(
+        self, task: dict, skill_set: str | None = None, during=None, reviewer: str = "claude"
+    ) -> tuple[dict, dict]:
+        """One review cycle; `during(scratch)` runs while the reviewer is live."""
         bin_dir = Path(self.temp.name) / "bin"
         bin_dir.mkdir(exist_ok=True)
-        (bin_dir / "claude").write_text(FAKE_REVIEWER.format(python=sys.executable))
-        (bin_dir / "claude").chmod(0o755)
+        for runtime in ("claude", "codex"):
+            (bin_dir / runtime).write_text(FAKE_REVIEWER.format(python=sys.executable))
+            (bin_dir / runtime).chmod(0o755)
         reports: list[dict] = []
 
         def launch(review_task_id, command, wait=False):
-            worker = self.coordinator.launch_worker(review_task_id, None, wait=True, agent="claude")
+            worker = self.coordinator.launch_worker(review_task_id, None, wait=True, agent=reviewer)
             report = json.loads((Path(worker["context_file"]).parent / "review.json").read_text())
             reports.append(report)
+            if during is not None:
+                during(report["scratch"])
             self.coordinator.record_worker_message(
                 worker["id"], "result", report.get("verdict") or "APPROVED nothing to prove"
             )
@@ -191,11 +204,20 @@ class ReviewMethodEndToEndTests(HelmTestCase):
         with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}), \
              mock.patch.object(adapter, "launch_task", side_effect=launch), \
              mock.patch.object(self.coordinator, "pick_reviewer_agent", return_value={
-                 "agent": "claude", "command": None,
+                 "agent": reviewer, "command": None,
                  "independence": "different-model", "reason": "test",
              }):
             outcome = adapter.run_review_cycle(task["id"], rounds=1, timeout=5.0, skill_set=skill_set)
-        return task, outcome, reports[0], tip
+        return outcome, reports[0]
+
+    def _review(self, method_pref: bool, skill_set: str | None = None) -> tuple[dict, dict, dict, str]:
+        task, tip = self._task(method_pref)
+        outcome, report = self._cycle(task, skill_set=skill_set)
+        return task, outcome, report, tip
+
+    @staticmethod
+    def _run(cwd: str | Path, *argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(cwd), *argv], text=True, capture_output=True)
 
     def test_a_pstack_review_proves_its_finding_in_a_scratch_copy_and_leaves_the_author_alone(self) -> None:
         task, outcome, report, tip = self._review(method_pref=True)
@@ -208,16 +230,16 @@ class ReviewMethodEndToEndTests(HelmTestCase):
         self.assertEqual(report["test_code"], 1, report["verdict"])
         self.assertIn("AssertionError: -1 != 5", report["verdict"])
         self.assertIn("Evidence:", outcome["rounds"][0]["text"])
-        # The scratch copy is detached, so the reviewer's own commit there
-        # moved no branch, and it cannot check the author's branch out.
+        # The scratch is its own repository on no branch, so the reviewer's
+        # own commit there moved no branch, and the author's branch is not in
+        # it to check out.
         self.assertEqual(report["commit_code"], 0)
         self.assertEqual(report["head"], "HEAD")
         self.assertNotEqual(report["checkout_code"], 0)
-        self.assertIn("already", report["checkout_out"])
         self.assertEqual(self._git(workspace, "rev-parse", "HEAD"), tip)
         self.assertEqual(self._git(workspace, "rev-parse", task["branch"]), tip)
         self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
-        # Cleaned up: no directory, no registered worktree.
+        # Cleaned up: no directory, and nothing ever registered in the author's repo.
         self.assertFalse(Path(report["scratch"]).exists())
         self.assertNotIn(report["scratch"], self._git(workspace, "worktree", "list"))
 
@@ -233,3 +255,102 @@ class ReviewMethodEndToEndTests(HelmTestCase):
         self.assertEqual(outcome["review_method"], "none")
         self.assertEqual(report["line"], "")
         self.assertEqual(outcome["verdict"], "approved")
+
+    def test_the_scratch_shares_no_refs_or_config_with_the_author(self) -> None:
+        task, tip = self._task(method_pref=True)
+        workspace = task["workspace"]
+        hooks_before = self._run(workspace, "config", "--get", "core.hooksPath").stdout
+        pushes: list[subprocess.CompletedProcess[str]] = []
+
+        def tamper(scratch: str) -> None:
+            self._run(scratch, "-c", "user.name=r", "-c", "user.email=r@example.invalid",
+                      "commit", "--allow-empty", "-qm", "reviewer commit")
+            self._run(scratch, "update-ref", f"refs/heads/{task['branch']}", "HEAD")
+            self._run(scratch, "config", "core.hooksPath", "/nonexistent/reviewer-hooks")
+            pushes.append(self._run(scratch, "push"))
+            pushes.append(self._run(scratch, "push", "origin", f"HEAD:{task['branch']}"))
+
+        self._cycle(task, during=tamper)
+
+        self.assertEqual(self._git(workspace, "rev-parse", task["branch"]), tip)
+        self.assertEqual(self._git(workspace, "rev-parse", "HEAD"), tip)
+        self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+        self.assertEqual(self._run(workspace, "config", "--get", "core.hooksPath").stdout, hooks_before)
+        # The scratch has nowhere to push to: no remote leads back.
+        for push in pushes:
+            self.assertNotEqual(push.returncode, 0, push.stdout + push.stderr)
+        self.assertEqual(self._git(workspace, "rev-parse", task["branch"]), tip)
+
+    def test_a_locked_scratch_is_still_removed_and_the_next_review_gets_one(self) -> None:
+        task, _tip = self._task(method_pref=True)
+        workspace = task["workspace"]
+
+        def lock(scratch: str) -> None:
+            self._run(workspace, "worktree", "lock", scratch)
+            self._run(scratch, "worktree", "lock", scratch)
+
+        _outcome, first = self._cycle(task, during=lock)
+        self.assertFalse(Path(first["scratch"]).exists())
+        self.assertNotIn(first["scratch"], self._git(workspace, "worktree", "list"))
+
+        _outcome, second = self._cycle(task)
+        self.assertIsNotNone(second["scratch"], second["line"])
+        self.assertEqual(second["test_code"], 1, second["verdict"])
+        self.assertFalse(Path(second["scratch"]).exists())
+
+    def _printed(self, outcome: dict) -> str:
+        args = argparse.Namespace(
+            task_id=outcome["task_id"], reviewer_agent=None, reviewer_model=None,
+            reviewer_effort=None, rounds=1, timeout=5.0, skill_set=None,
+        )
+        out = io.StringIO()
+        with mock.patch("helm.cli.HerdrAdapter") as adapter, contextlib.redirect_stdout(out):
+            adapter.return_value.run_review_cycle.return_value = outcome
+            cli._cmd_review(argparse.Namespace(coordinator=self.coordinator), args)
+        return out.getvalue()
+
+    def test_a_profile_declaring_the_claude_runtime_gets_the_method_and_a_scratch(self) -> None:
+        agents = Path(self.temp.name) / "profiles.json"
+        agents.write_text(json.dumps([{"id": "claude-prof", "name": "claude-prof", "runtime": "claude"}]))
+        task, _tip = self._task(method_pref=True)
+        with mock.patch.dict(os.environ, {"HELM_AGENTS_FILE": str(agents)}):
+            outcome, report = self._cycle(task, reviewer="claude-prof")
+        self.assertIsNotNone(report["scratch"], report["line"])
+        self.assertEqual(report["test_code"], 1, report["verdict"])
+        self.assertTrue(outcome["review_method_applied"], outcome["review_method_note"])
+        self.assertIn("review method: pstack\n", self._printed(outcome))
+
+    def test_an_omitted_method_is_reported_as_omitted_not_as_applied(self) -> None:
+        task, _tip = self._task(method_pref=True)
+        outcome, report = self._cycle(task, reviewer="codex")
+        self.assertIsNone(report["scratch"])
+        printed = self._printed(outcome)
+        self.assertNotIn("review method: pstack\n", printed)
+        self.assertIn("review method: pstack requested, not applied: ", printed)
+        self.assertIn("unavailable on runtime codex", printed)
+
+    def test_a_stale_scratch_is_replaced_and_task_cleanup_sheds_one_left_behind(self) -> None:
+        task, _tip = self._task(method_pref=True)
+        scratch = self.state.directory / "reviews" / task["id"] / "scratch"
+        # What a review killed by a signal leaves: its `finally` never ran.
+        scratch.mkdir(parents=True)
+        (scratch / "stale.txt").write_text("from a killed review")
+        seen: list[bool] = []
+        self._cycle(task, during=lambda path: seen.append((Path(path) / "stale.txt").exists()))
+        self.assertEqual(seen, [False])
+
+        scratch.mkdir(parents=True)
+        (scratch / "stale.txt").write_text("from a killed review")
+        self.coordinator.record_worker_message(task["author_worker"], "result", "done")
+        self.coordinator.stop_worker(task["author_worker"], reason="its session ended")
+        self.coordinator.cleanup_task(task["id"])
+        self.assertFalse(scratch.exists())
+
+    def test_archiving_a_task_sheds_its_scratch(self) -> None:
+        task, _tip = self._task(method_pref=True)
+        scratch = self.state.directory / "reviews" / task["id"] / "scratch"
+        scratch.mkdir(parents=True)
+        with mock.patch.object(self.coordinator, "archivable_task_ids", return_value=[task["id"]]), \
+             mock.patch.object(self.coordinator, "authority"):
+            self.coordinator.archive_tasks([task["id"]])
+        self.assertFalse(scratch.exists())

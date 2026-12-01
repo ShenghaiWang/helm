@@ -65,8 +65,8 @@ def _review_scratch_line(scratch: str | None) -> str:
         )
     return (
         f"Helm made a scratch copy of the reviewed commit at {scratch}: a "
-        "detached checkout on no branch, yours to write, and removed when the "
-        "review ends. Put repros and new tests there and run them there. It "
+        "standalone repository on no branch and with no remote, yours to "
+        "write, and removed when the review ends. Put repros and new tests there and run them there. It "
         "holds tracked files only, with no installed dependencies, build "
         "outputs or submodules; where a run needs those, run it read-only "
         "against the author's checkout. The author's checkout and branch stay "
@@ -303,7 +303,14 @@ class LaunchMixin:
         # above nothing. They are the project's own instructions for doing a
         # kind of work, so they come after that project's knowledge, and they
         # are guidance a worker reads rather than authority it can invoke.
-        runtime = (agent or {}).get("runtime") or task.get("agent_id") or ""
+        # A configured profile is judged by the runtime it declares, not by
+        # its own id: a profile `claude-prof` running Claude Code is claude.
+        runtime = (
+            (agent or {}).get("runtime")
+            or ((agent or {}).get("profile") or {}).get("runtime")
+            or task.get("agent_id")
+            or ""
+        )
         skills = self.select_skills(project, task, runtime)
         if skills["selected"] or skills["problems"]:
             sections.append(
