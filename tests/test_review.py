@@ -2880,6 +2880,25 @@ class OneReviewerAndWhatItJudgesTests(HelmTestCase):
         self.coordinator.record_worker_message(session["id"], "result", "APPROVED")
         self.assertEqual(reviewer()["reviews"], task_id)
 
+    def test_a_reviewer_abandoned_before_launch_does_not_refuse_every_later_review(self) -> None:
+        """A loop killed between create_task and launch left its reviewer `created` forever."""
+        _, worker = self._artifact_task("abandonedreviewer")
+        task_id = worker["task_id"]
+        abandoned = self.coordinator.create_task(
+            worker["project_id"], "review it", role="reviewer", reviews=task_id, read_only=True
+        )
+        with self.coordinator.store.locked() as data:
+            data["tasks"][abandoned["id"]]["created_at"] = "2020-01-01T00:00:00Z"
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        adapter._clear_stale_reviewers_for(task_id)
+        self.assertEqual(self.coordinator.store.load()["tasks"][abandoned["id"]]["status"], "failed")
+        with self.coordinator.store.locked() as data:
+            data["tasks"][abandoned["id"]]["status"] = "created"
+        replacement = self.coordinator.create_task(
+            worker["project_id"], "review it", role="reviewer", reviews=task_id, read_only=True
+        )
+        self.assertEqual(replacement["reviews"], task_id)
+
     def test_a_reviewer_without_a_contract_is_shown_what_the_author_was_asked(self) -> None:
         task, worker = self._artifact_task("askedbrief")
         self.coordinator.record_worker_message(worker["id"], "result", "done")

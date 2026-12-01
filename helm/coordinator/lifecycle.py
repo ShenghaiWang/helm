@@ -46,6 +46,8 @@ from ..values import (
     _ROLE_DIRECTORY,
     _color_for,
     _bounded_brief,
+    _dt_now,
+    _parse_iso,
     _safe_text,
     _warn_brief_truncated,
     _validate_agent_id,
@@ -511,20 +513,41 @@ class LifecycleMixin:
                 waiting.append(blocker_id)
         return waiting
 
-    @staticmethod
-    def _refuse_second_reviewer_locked(data: dict[str, Any], reviews: str) -> None:
+    #: A reviewer task this old with no session was abandoned between
+    #: `create_task` and its launch -- a review loop killed mid-start -- and
+    #: is not another loop's reviewer starting up.
+    REVIEWER_START_GRACE_SECONDS = 120.0
+
+    @classmethod
+    def reviewer_start_abandoned(cls, data: dict[str, Any], task: dict[str, Any]) -> bool:
+        if task.get("status") not in {"created", "allocated"}:
+            return False
+        if any(worker.get("task_id") == task["id"] for worker in data.get("workers", {}).values()):
+            return False
+        try:
+            age = (_dt_now() - _parse_iso(task.get("created_at"))).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return age > cls.REVIEWER_START_GRACE_SECONDS
+
+    @classmethod
+    def _refuse_second_reviewer_locked(cls, data: dict[str, Any], reviews: str) -> None:
         """One reviewer per reviewed task, checked where the task is minted.
 
         The review loop's own check ran seconds before this lock, and counted
         only a running session, so two loops started together both passed it
         and put two reviewers on one commit. A reviewer created or allocated
-        but not yet launched is the other loop's, mid-start.
+        but not yet launched is the other loop's, mid-start -- unless it is
+        old enough to have been abandoned, which would refuse every later
+        review of the task forever.
         """
         workers = data.get("workers", {}).values()
         for other in data.get("tasks", {}).values():
             if other.get("role") != "reviewer" or other.get("reviews") != reviews:
                 continue
-            starting = other.get("status") in {"created", "allocated"}
+            starting = other.get("status") in {"created", "allocated"} and not cls.reviewer_start_abandoned(
+                data, other
+            )
             running = other.get("status") == "running" and any(
                 worker.get("task_id") == other["id"] and worker.get("status") == "running"
                 for worker in workers

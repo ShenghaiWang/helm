@@ -2986,13 +2986,19 @@ class HerdrAdapter:
         the moment Helm knows that old session is no longer the driver, so
         settle it first and keep its log/workspace as evidence.
         """
-        data = self.coordinator.store.load()
         stale: list[dict[str, Any]] = []
-        reviewing = {
-            candidate["id"]
-            for candidate in data.get("tasks", {}).values()
-            if candidate.get("role") == "reviewer" and candidate.get("reviews") == task_id
-        }
+        with self.coordinator.store.locked() as data:
+            reviewing = {
+                candidate["id"]
+                for candidate in data.get("tasks", {}).values()
+                if candidate.get("role") == "reviewer" and candidate.get("reviews") == task_id
+            }
+            # A loop killed between creating its reviewer and launching it
+            # left a task no session will ever settle.
+            for review_id in reviewing:
+                abandoned = data["tasks"][review_id]
+                if self.coordinator.reviewer_start_abandoned(data, abandoned):
+                    abandoned["status"] = "failed"
         if not reviewing:
             return stale
         layouts = self._herdr_state(data).get("workers", {})
