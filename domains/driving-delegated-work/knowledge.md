@@ -145,7 +145,10 @@ sets the root enables (`skills.sets` in `helm prefs show`; none means skip
 this). Pick `pstack` for rigorous multi-step work, cross-cutting design,
 cross-model review, and read-only investigations. Pick `pocock` for test-first
 implementation, shaping a spec into tickets, and focused bug diagnosis. Pick
-`none` when neither earns its place, such as a mechanical rename. Pass it as
+`osmani` for standard feature work across the lifecycle (spec, plan, build,
+test, review), especially web and frontend work, and for security,
+accessibility, or performance quality passes. Pick `none` when no set earns
+its place, such as a mechanical rename. Pass it as
 `--skill-set` on `helm task create`, or on `helm task continue` when a round
 changes kind, and name the choice and its reason in your report. The sets load
 only under the `claude` runtime: on any other, Helm omits the method line and

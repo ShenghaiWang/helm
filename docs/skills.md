@@ -61,23 +61,24 @@ that can constrain them and above nothing.
 
 Project skills say how *this repository* does a kind of work. A **skill set**
 is a published, general-purpose engineering method a worker can follow on any
-project, such as an agent plugin of workflow skills. Helm knows two, in
+project, such as an agent plugin of workflow skills. Helm knows three, in
 `SKILL_SETS` in `helm/values.py`:
 
 | Set | Entry point | Loads under |
 | --- | --- | --- |
 | `pstack` | the `/pstack:poteto-mode` skill and the playbook it routes to | `claude` |
 | `pocock` | the `mattpocock-skills` plugin's skills that fit, such as `tdd`, `diagnosing-bugs`, `to-spec`, `to-tickets`, `code-review` | `claude` |
+| `osmani` | the `agent-skills` plugin's lifecycle skills (`spec-driven-development`, `planning-and-task-breakdown`, `incremental-implementation`, `test-driven-development`, `code-review-and-quality`) and its quality skills (`security-and-hardening`, `accessibility-engineering`, `performance-optimization`) | `claude` |
 
 **A root opts in.** Helm offers none by default. The commander enables the
-sets this root may use, for example both:
+sets this root may use, for example all three:
 
 ```
-helm prefs set skills.sets pstack pocock
+helm prefs set skills.sets pstack pocock osmani
 ```
 
 **The task lead chooses per task**, by fit, with `--skill-set
-pstack|pocock|none` on `helm task create` (or `helm task continue`). An
+pstack|pocock|osmani|none` on `helm task create` (or `helm task continue`). An
 unknown name is refused, and so is a set the root has not enabled. The
 error names the `helm prefs set` command that would enable it. `none` records
 an explicit "no method" and needs no enabling. The choice is on the task and
@@ -92,9 +93,11 @@ created is omitted the same way, with that reason recorded.
 
 **Authority.** A skill set is guidance, like a project skill, and ranks below
 it. It cannot authorize a protected action, widen the brief, or change who
-approves. Where a set's own instructions say to push, open a PR, merge, or act
-without asking, Helm's rules win and the worker reports through Helm instead.
-Helm installs neither plugin. A root that enables a set is saying it is
+approves. Where a set's own instructions say to push, open a PR, merge, ship,
+or act without asking, Helm's rules win and the worker reports through Helm
+instead. The `osmani` method line says this outright for the plugin's
+`/agent-skills:ship` command and `shipping-and-launch` skill.
+Helm installs none of these plugins. A root that enables a set is saying it is
 installed for the runtime its workers use.
 
 ## Non-goals

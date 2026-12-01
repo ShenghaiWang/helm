@@ -53,6 +53,27 @@ class SkillSetTests(HelmTestCase):
         pstack = self._context(self._task("pstack"), CLAUDE)
         self.assertIn("/pstack:poteto-mode", self._section(pstack, "working-method")["content"])
 
+    def test_osmani_is_offered_like_any_other_set(self) -> None:
+        with self.assertRaisesRegex(HelmError, r"not enabled.*helm prefs set skills.sets osmani"):
+            self._task("osmani")
+        self.write_preferences(skills={"sets": ["osmani"]})
+        task = self._task("osmani")
+        self.assertEqual(task["skill_set"], "osmani")
+
+        line = self._section(self._context(task, CLAUDE), "working-method")["content"]
+        for skill in (
+            "spec-driven-development", "planning-and-task-breakdown",
+            "incremental-implementation", "test-driven-development",
+            "code-review-and-quality", "security-and-hardening",
+            "accessibility-engineering", "performance-optimization",
+        ):
+            self.assertIn(f"agent-skills:{skill}", line)
+        self.assertIn("shipping is Helm's", line)
+
+        codex = self._context(task, CODEX)
+        self.assertIsNone(self._section(codex, "working-method"))
+        self.assertIn("unavailable on runtime codex", codex["working_method"]["note"])
+
     def test_a_set_the_root_has_not_enabled_is_refused_with_the_enable_command(self) -> None:
         with self.assertRaisesRegex(HelmError, r"not enabled.*helm prefs set skills.sets pstack"):
             self._task("pstack")

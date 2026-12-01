@@ -497,8 +497,9 @@ THE LOOP YOU OWN
   yours: nobody approves it, no task waits on it, and Helm has no spec state of
   its own. Put the verdict into the task brief -- your project record is not
   in a worker's context. If this root enables skill sets (`skills.sets` in
-  `helm prefs show`), choose one per task by fit with `--skill-set`, and name
-  your choice in your report.
+  `helm prefs show`), choose one per task by fit with `--skill-set` (pstack:
+  rigorous or cross-model work; pocock: test-first, bug diagnosis; osmani:
+  feature work, web and quality passes), and name your choice in your report.
 - Answer. Decide a worker's questions and routine confirmations from the task
   goal and this project's files, and nudge a silent one: `helm watch`, then
   `helm worker answer <worker-id> --text "..."`.
@@ -898,6 +899,21 @@ SKILL_SETS: dict[str, SkillSet] = {
         "implementation, /mattpocock-skills:diagnosing-bugs for a defect, "
         "/mattpocock-skills:to-spec or /mattpocock-skills:to-tickets to shape "
         "the work, and /mattpocock-skills:code-review before you report.",
+    ),
+    "osmani": SkillSet(
+        frozenset({"claude"}),
+        "Work with the agent-skills plugin through its lifecycle: spec, plan, "
+        "build, test, review. Its /agent-skills:spec, :plan, :build, :test and "
+        ":review commands are user-invoked, so invoke the skills they wrap: "
+        "agent-skills:spec-driven-development, "
+        "agent-skills:planning-and-task-breakdown, "
+        "agent-skills:incremental-implementation, "
+        "agent-skills:test-driven-development, and "
+        "agent-skills:code-review-and-quality before you report. For a quality "
+        "pass add agent-skills:security-and-hardening, "
+        "agent-skills:accessibility-engineering or "
+        "agent-skills:performance-optimization. Leave out /agent-skills:ship "
+        "and agent-skills:shipping-and-launch: shipping is Helm's.",
     ),
 }
 #: A lead's explicit "no skill set for this task", distinct from not choosing.
