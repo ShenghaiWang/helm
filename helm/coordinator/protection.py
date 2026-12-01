@@ -842,6 +842,24 @@ class ProtectionMixin:
             return "duplicate", current
         return "bound", current
 
+    def _record_review_base(self, task_id: str, review_tip: str, review_base: str) -> str:
+        """Record the commit a review round of `task_id` diffed `review_tip` from.
+
+        Only the review knows what its reviewer was shown: `review_base...tip`,
+        whose left side is the merge-base taken here, at review time. Approval
+        reads it back rather than re-deriving it from refs that may have moved
+        since. Keyed by the reviewed commit; a later review of the same commit
+        replaces the earlier one.
+        """
+        with self.store.locked() as data:
+            task = self._task(data, task_id)
+            self._require_review_driver(data, task_id, "recording what a review diffed")
+            base = _git(
+                Path(task["workspace"]), "merge-base", review_base, review_tip, check=False
+            ).strip()
+            task.setdefault("review_bases", {})[review_tip] = base or None
+            return base
+
     def _open_review_round(self, reviewer_task_id: str, review_tip: str) -> dict[str, Any]:
         """Hand a kept reviewer its next round: one new, immutable commit.
 
@@ -2035,6 +2053,8 @@ class ProtectionMixin:
             # approval moves, widening the range over a commit the review
             # never showed. Those record no base, and `--rebase` refuses.
             review_base = _pinned_review_base(workspace, task, revision)
+            if review_base != (task.get("review_bases") or {}).get(revision):
+                review_base = None
             reviewed_fingerprint = None
             if review_base:
                 with contextlib.suppress(HelmError):
@@ -2487,7 +2507,8 @@ class ProtectionMixin:
         fingerprint = approval.get("reviewed_fingerprint")
         if not (old_base and fingerprint):
             raise SafetyError(
-                f"refusing --rebase: this task's review base is not pinned, so the reviewed range "
+                f"refusing --rebase: this task's review base is not pinned to a review recorded for "
+                f"this revision, so the reviewed range "
                 f"cannot be told apart from {base}; {unchanged}. Rebase it in a --state-changing "
                 f"round and re-approve: {next_step}; then helm task approve {task_id}"
             )

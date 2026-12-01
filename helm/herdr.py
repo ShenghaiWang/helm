@@ -2024,7 +2024,7 @@ class HerdrAdapter:
                 # attached to it -- never to whatever the branch points at
                 # when the verdict lands, which is a commit the author may
                 # have added after the reviewer stopped reading.
-                review_tip = self._review_round_tip(task)
+                review_tip = self._review_round_tip(task, review_base)
                 # Below the pin, so the freshness verdict compares the author's
                 # evidence with the very commit this round reviews -- not with
                 # whatever the checkout happens to point at.
@@ -3283,12 +3283,13 @@ class HerdrAdapter:
             overflow -= len(section) - len(sections[index])
         return head + "".join(sections)
 
-    def _review_round_tip(self, task: dict[str, Any]) -> str:
+    def _review_round_tip(self, task: dict[str, Any], review_base: str) -> str:
         """The full commit id the task branch points at now, for one review round.
 
         Refused rather than guessed when it cannot be read: a round with no
         pinned commit would have to infer what it reviewed later, which is the
-        inference this exists to remove.
+        inference this exists to remove. The base the round diffs it from is
+        recorded with it, because approval cannot work that out afterwards.
         """
         tip = ""
         workspace = task.get("workspace")
@@ -3304,6 +3305,7 @@ class HerdrAdapter:
                 f"cannot read the commit task {task['id']}'s branch {branch} points at; "
                 "a review must be pinned to one exact commit"
             )
+        self.coordinator._record_review_base(task["id"], tip, review_base)
         return tip
 
     def _prepare_kept_review_round(
@@ -3318,7 +3320,7 @@ class HerdrAdapter:
         round cannot be handed to this reviewer, with nothing moved.
         """
         try:
-            review_tip = self._review_round_tip(task)
+            review_tip = self._review_round_tip(task, review_base)
         except HelmError:
             return None
         _fragment, diff_path = self._precomputed_diff(task, review_base, review_tip)

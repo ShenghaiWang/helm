@@ -45,6 +45,7 @@ class MergeRebaseTests(HelmTestCase):
             self.coordinator.record_task_evidence(
                 task["id"], tip=self._tip(task), command="python3 -m unittest", exit_code=0, cases=3
             )
+        self._review(task)
         self.coordinator.approve_task(task["id"], "reviewed")
         return root, task
 
@@ -214,6 +215,7 @@ class MergeRebaseTests(HelmTestCase):
         )
         self.assertEqual(worker["status"], "completed")
         task = self.coordinator.inspect_task(task["id"])["task"]
+        self._review(task)
         self.coordinator.approve_task(task["id"], "reviewed")
         reviewed = self._tip(task)
         self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
@@ -263,6 +265,7 @@ class MergeRebaseTests(HelmTestCase):
         )
         self.assertEqual(worker["status"], "completed")
         task = self.coordinator.inspect_task(task["id"])["task"]
+        self._review(task)
         self.coordinator.approve_task(task["id"], "reviewed")
         reviewed = self._tip(task)
         output = Path(task["workspace"]) / "render.out"
@@ -296,6 +299,7 @@ class MergeRebaseTests(HelmTestCase):
         # A later round rebased the branch onto the base holding the secret,
         # so the reviewer's base..branch diff never showed it.
         self._run_git(Path(task["workspace"]), "rebase", "-q", task["base_branch"])
+        self._review(task)
         self.coordinator.approve_task(task["id"], "reviewed")
         reviewed = self._tip(task)
         self._run_git(root, "reset", "-q", "--hard", cut)
@@ -346,6 +350,7 @@ class MergeRebaseTests(HelmTestCase):
         task = self.coordinator.inspect_task(task["id"])["task"]
         # The reviewer diffed from the cut point, which already held secret.txt,
         # so the review never showed it; then the base dropped it.
+        self._review(task)
         self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
         self.coordinator.approve_task(task["id"], "reviewed")
         reviewed = self._tip(task)
@@ -369,16 +374,18 @@ class MergeRebaseTests(HelmTestCase):
         self.assertEqual(worker["status"], "completed")
         return root, self.coordinator.inspect_task(task["id"])["task"]
 
-    def _review_target(self, task: dict) -> str:
+    def _review(self, task: dict) -> str:
+        """Resolve and record one review round the way the review loop does."""
         data = self.coordinator.store.load()
         record = data["tasks"][task["id"]]
-        return HerdrAdapter(self.coordinator, FakeHerdr())._review_target(
-            data["projects"][record["project_id"]], record
-        )
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        base = adapter._review_target(data["projects"][record["project_id"]], record)
+        adapter._review_round_tip(record, base)
+        return base
 
     def test_the_recorded_review_base_does_not_follow_refs_moved_after_the_review(self) -> None:
         root, task = self._reviewed_unapproved("review-base")
-        reviewed_from = self._review_target(task)
+        reviewed_from = self._review(task)
         self._advance_base(root, {"dropped.txt": "rewritten away\n"})
         self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
         self._advance_base(root, {"other.txt": "base\n"})
@@ -402,7 +409,7 @@ class MergeRebaseTests(HelmTestCase):
                         )
                 # The review fell back to the merge-base, which held secret.txt,
                 # so its diff never showed it; then the base dropped it.
-                self.assertEqual(self._review_target(task), self._run_git(root, "rev-parse", "HEAD"))
+                self.assertEqual(self._review(task), self._run_git(root, "rev-parse", "HEAD"))
                 self._run_git(root, "reset", "-q", "--hard", "HEAD~1")
                 self.coordinator.approve_task(task["id"], "reviewed")
                 reviewed = self._tip(task)
@@ -435,6 +442,7 @@ class MergeRebaseTests(HelmTestCase):
         )
         self.assertEqual(worker["status"], "completed")
         task = self.coordinator.inspect_task(task["id"])["task"]
+        self._review(task)
         self.coordinator.approve_task(task["id"], "reviewed")
         reviewed = self._tip(task)
         output = Path(task["workspace"]) / "render.out"
@@ -445,4 +453,40 @@ class MergeRebaseTests(HelmTestCase):
         with self.assertRaisesRegex(SafetyError, r"render\.out"):
             self.coordinator.merge_task(task["id"], rebase=True)
         self.assertEqual(output.read_text(), "the worker's build output\n")
+        self._assert_untouched(task, reviewed)
+
+    def test_a_round_rebased_onto_a_base_reset_before_approval_refuses_rather_than_landing_what_review_never_saw(
+        self,
+    ) -> None:
+        root, task = self._reviewed_unapproved("round-rebased-reset")
+        cut = self._run_git(root, "rev-parse", "HEAD")
+        secret = self._advance_base(root, {"secret.txt": "leaked\n"})
+        self._run_git(Path(task["workspace"]), "rebase", "-q", task["base_branch"])
+        # The review diffed from the base holding the secret, so it never
+        # showed it; then the base dropped it, so the pin reads as an ancestor
+        # nothing advanced past. Only the review's own record tells them apart.
+        self.assertEqual(self._review(task), secret)
+        self._run_git(root, "reset", "-q", "--hard", cut)
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        self.assertIsNone(self.coordinator.inspect_task(task["id"])["task"]["approval"]["review_base"])
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"review base is not pinned.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
+        self._assert_untouched(task, reviewed)
+        self.assertFalse((root / "secret.txt").exists())
+
+    def test_an_approval_of_a_revision_no_review_recorded_refuses_rebase(self) -> None:
+        root, task = self._reviewed_unapproved("unreviewed-revision")
+        self._review(task)
+        workspace = Path(task["workspace"])
+        (workspace / "late.txt").write_text("after the review\n")
+        self._run_git(workspace, "add", "late.txt")
+        self._run_git(workspace, "commit", "-qm", "unreviewed")
+        self.coordinator.approve_task(task["id"], "reviewed")
+        reviewed = self._tip(task)
+        self.assertIsNone(self.coordinator.inspect_task(task["id"])["task"]["approval"]["review_base"])
+        self._advance_base(root, {"other.txt": "base\n"})
+        with self.assertRaisesRegex(SafetyError, r"review base is not pinned.*--state-changing"):
+            self.coordinator.merge_task(task["id"], rebase=True)
         self._assert_untouched(task, reviewed)
