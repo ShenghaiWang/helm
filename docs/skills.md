@@ -100,6 +100,55 @@ instead. The `osmani` method line says this outright for the plugin's
 Helm installs none of these plugins. A root that enables a set is saying it is
 installed for the runtime its workers use.
 
+### A review method
+
+A reviewer can work by a set too. Only a set with a review method qualifies,
+and today that is `pstack`. Under it the reviewer follows pstack's
+`interrogate` and `principle-prove-it-works` skills for the one change: it
+tries to break the change, and a finding counts only when a run proves it.
+Each finding carries the exact command, its output, and the output the
+intent requires. A finding no run proved is dropped, or kept as a NIT marked
+unproven that never requests changes. The reviewer runs the project's own
+tests for the change and, where the project has a `verify-*` skill under
+`.claude/skills/` or `.agents/skills/`, drives the real artifact with it.
+The verdict keeps its format, APPROVED or CHANGES-REQUESTED first, and ends
+with an `Evidence:` section listing what was run and what it returned. Helm
+records it as it records any verdict.
+
+The root sets a default, and a single review can override it:
+
+```
+helm prefs set skills.sets pstack
+helm prefs set review.skill_set pstack
+helm review <task> --skill-set pstack   # or --skill-set none for this one review
+```
+
+`review.skill_set` must name a set `skills.sets` enables. Preferences refuse
+it otherwise and print the command that would enable it. `--skill-set` is
+checked the same way. The method line is `REVIEW METHOD:` in the reviewer's
+`working-method` section, and only a reviewer gets it. A worker task with the
+same set still gets `WORKING METHOD:`. It is composed only on a runtime that
+can load the set. pstack loads under `claude` alone, so a review that the
+independence rule sends to another runtime gets no method line, and the
+reviewer task's `working_method` record says why. Pin `review.agent claude`
+when the authors run elsewhere and every review should prove its findings.
+
+**Scratch copy.** Proving a finding means writing a repro or a failing test,
+and the author's checkout is not the place for it. So when the method
+applies, Helm adds a detached worktree of the reviewed commit at
+`state/reviews/<task>/scratch` before the reviewer starts. The method line
+names the path. A kept reviewer's next round moves the same checkout to the
+new commit and keeps its untracked files. The checkout is on no branch, so a
+commit the reviewer makes there moves nothing, and the author's branch stays
+out of its reach. It holds tracked files only, with no installed dependencies,
+build outputs or submodules. A run that needs those goes read-only against
+the author's checkout. Helm removes the scratch worktree when the review loop
+ends, however it ends.
+
+The reviewer's authority is unchanged. It edits, stages and commits nothing
+in the author's checkout, its verdict is the same verdict, and
+`SKILL_SET_BOUNDARY` still ranks the method below Helm's rules.
+
 ## Non-goals
 
 - Helm does not install, enable, scaffold, or write skills. It reads them.

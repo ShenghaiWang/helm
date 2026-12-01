@@ -177,6 +177,7 @@ class PreferenceSchemaTests(HelmTestCase):
                 "execution.turns",
                 "evidence.standard",
                 "skills.sets",
+                "review.skill_set",
                 "effort.default",
                 "effort.runtimes.<runtime>",
             },

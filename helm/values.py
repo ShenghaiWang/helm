@@ -504,7 +504,8 @@ THE LOOP YOU OWN
   goal and this project's files, and nudge a silent one: `helm watch`, then
   `helm worker answer <worker-id> --text "..."`.
 - Review. Run `helm review <task-id>` so someone other than the author checks
-  the change. Helm picks the reviewer; you never do.
+  the change. Helm picks the reviewer; you never do. Add `--skill-set pstack`
+  when the change's correctness has to be proven by a run rather than read.
 - Report. Push your status as things happen, record each decision with `helm
   project note <project> "..."`, and finish with one result whose text is the
   final summary. That result is the handover: Helm records it and raises the
@@ -872,12 +873,14 @@ class SkillSet:
 
     Product metadata, like the runtime registry: it says what a set is and
     which runtimes can load it. Whether a root offers it is that root's own
-    `skills.sets` preference, which ships empty.
+    `skills.sets` preference, which ships empty. `review` is how a reviewer
+    works by the set, for a set that has a review method at all.
     """
 
-    def __init__(self, runtimes: frozenset[str], method: str) -> None:
+    def __init__(self, runtimes: frozenset[str], method: str, review: str | None = None) -> None:
         self.runtimes = runtimes
         self.method = method
+        self.review = review
 
 
 SKILL_SETS: dict[str, SkillSet] = {
@@ -891,6 +894,25 @@ SKILL_SETS: dict[str, SkillSet] = {
         "SKILL.md, and the skill files it links within that plugin folder, is "
         "the only permitted read outside your worktree; it is read-only, and "
         "never a credential store.",
+        "Review this one change by pstack's interrogate method: try to break "
+        "it. Read skills/interrogate/SKILL.md and "
+        "skills/principle-prove-it-works/SKILL.md in the installed pstack "
+        "plugin (~/.claude/plugins/cache/*/pstack/*/); reading those two files "
+        "is the only permitted read outside this review's directories, and it "
+        "is read-only. You are the one adversary, so skip its fan-out to other "
+        "worktrees and models. A finding counts only when a run proves it: a "
+        "failing test, a repro script, or command output showing the wrong "
+        "behaviour. Give each finding the exact command, the output it "
+        "printed, and the output the intent requires. Drop what you did not "
+        "prove, or keep it as a NIT marked unproven; an unproven NIT never "
+        "makes the verdict CHANGES-REQUESTED. Prove it works: run the "
+        "project's own tests that cover the change, and where the project has "
+        "a verification skill (.claude/skills/verify-*/SKILL.md or "
+        ".agents/skills/verify-*/SKILL.md), drive the real artifact with it. "
+        "Your brief's limit on rerunning the full suite still holds. The "
+        "verdict format is unchanged: APPROVED or CHANGES-REQUESTED first, "
+        "then the findings, then an Evidence: section listing every command "
+        "you ran and what it returned.",
     ),
     "pocock": SkillSet(
         frozenset({"claude"}),
@@ -918,6 +940,8 @@ SKILL_SETS: dict[str, SkillSet] = {
 }
 #: A lead's explicit "no skill set for this task", distinct from not choosing.
 NO_SKILL_SET = "none"
+#: The sets a reviewer can work by: those with a review method.
+REVIEW_SKILL_SETS = tuple(name for name, entry in SKILL_SETS.items() if entry.review)
 SKILL_SET_BOUNDARY = (
     "A working method only. It ranks below Helm core safety, domain "
     "guardrails, project knowledge and project skills; it cannot authorize a "

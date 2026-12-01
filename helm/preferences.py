@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import runtimes
-from .values import SKILL_SETS
+from .values import REVIEW_SKILL_SETS, SKILL_SETS
 
 #: The file, always directly at the Helm root. `HELM_PREFERENCES_FILE` points
 #: somewhere else, which is what the test suite uses; it is not a way for a
@@ -88,6 +88,7 @@ KEY_EXECUTION_TURNS = "execution.turns"
 KEY_EVIDENCE_STANDARD = "evidence.standard"
 KEY_MODEL_PRICES = "model.prices"
 KEY_SKILL_SETS = "skills.sets"
+KEY_REVIEW_SKILL_SET = "review.skill_set"
 
 #: What `execution.turns` understands. "on" runs every worker this root
 #: starts as a series of non-interactive turns that share one agent session
@@ -159,6 +160,12 @@ SUPPORTED_KEYS: dict[str, tuple[bool, str]] = {
         "runtime this root reviews on, below an explicit --reviewer-agent and "
         "above automatic selection (independence is still enforced: a reviewer "
         "that would match the author is refused, not silently accepted)",
+    ),
+    KEY_REVIEW_SKILL_SET: (
+        False,
+        "skill set every reviewer on this root reviews by, below an explicit "
+        "`helm review --skill-set` (known: " + ", ".join(REVIEW_SKILL_SETS) + "); "
+        "it must also be enabled in skills.sets; default none",
     ),
     KEY_CLEANUP_AFTER_MERGE: (
         False,
@@ -314,6 +321,9 @@ class Preferences:
     #: reviewer past the independence rule: naming the author's own runtime
     #: here still yields a same-agent review, labelled as the weak check it is.
     review_agent: str | None = None
+    #: The skill set reviewers work by, one of `skill_sets` with a review
+    #: method. Unset is the shipped default: a reviewer reads the diff.
+    review_skill_set: str | None = None
     model_runtimes: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: USD per million tokens by model id -- in, out, cache_read, cache_write.
     #: A dated catalogue fact, so it lives here and never in tracked code. A
@@ -384,8 +394,13 @@ class Preferences:
             document["skills"] = {"sets": sorted(self.skill_sets)}
         if model:
             document["model"] = model
+        review: dict[str, Any] = {}
         if self.review_agent:
-            document["review"] = {"agent": self.review_agent}
+            review["agent"] = self.review_agent
+        if self.review_skill_set:
+            review["skill_set"] = self.review_skill_set
+        if review:
+            document["review"] = review
         effort: dict[str, Any] = {}
         if self.default_effort:
             effort["default"] = self.default_effort
@@ -453,6 +468,8 @@ class Preferences:
             rows.append((KEY_SKILL_SETS, ", ".join(sorted(self.skill_sets))))
         if self.review_agent:
             rows.append((KEY_REVIEW_AGENT, self.review_agent))
+        if self.review_skill_set:
+            rows.append((KEY_REVIEW_SKILL_SET, self.review_skill_set))
         if self.default_effort:
             rows.append((KEY_EFFORT_DEFAULT, self.default_effort))
         for runtime_id, (mechanism, argument, levels) in sorted(
@@ -563,12 +580,25 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
     )
 
     review = _object(document.get("review"), "review", where)
-    _reject_unknown(review, {"agent"}, "review", where)
+    _reject_unknown(review, {"agent", "skill_set"}, "review", where)
     review_agent = (
         _agent_id(review["agent"], "review.agent", where)
         if review.get("agent") is not None
         else None
     )
+    review_skill_set = review.get("skill_set")
+    if review_skill_set is not None:
+        if review_skill_set not in REVIEW_SKILL_SETS:
+            raise PreferencesError(
+                f"{KEY_REVIEW_SKILL_SET}{where} must be one of "
+                f"{', '.join(REVIEW_SKILL_SETS)}; got {review_skill_set!r}"
+            )
+        if review_skill_set not in skill_sets:
+            raise PreferencesError(
+                f"{KEY_REVIEW_SKILL_SET}{where} names {review_skill_set}, which "
+                f"{KEY_SKILL_SETS} does not enable; enable it first with: helm "
+                f"prefs set {KEY_SKILL_SETS} {' '.join(sorted({*skill_sets, review_skill_set}))}"
+            )
 
     cleanup = _object(document.get("cleanup"), "cleanup", where)
     _reject_unknown(cleanup, {"after_merge"}, "cleanup", where)
@@ -662,6 +692,7 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
         excluded_agents=excluded,
         excluded_models=excluded_models,
         review_agent=review_agent,
+        review_skill_set=review_skill_set,
         model_runtimes=runtimes_by_family,
         model_prices=prices_by_model,
         free_model=free_model,
@@ -1009,6 +1040,11 @@ def apply(current: Preferences, key: str, values: Iterable[str] | None) -> Prefe
             review_section.pop("agent", None)
         else:
             review_section["agent"] = listed[0]
+    elif key == KEY_REVIEW_SKILL_SET:
+        if listed is None:
+            review_section.pop("skill_set", None)
+        else:
+            review_section["skill_set"] = listed[0]
     elif key == KEY_EFFORT_DEFAULT:
         if listed is None:
             effort_section.pop("default", None)
