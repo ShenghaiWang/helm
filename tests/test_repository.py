@@ -360,13 +360,13 @@ class RepositoryTests(HelmTestCase):
             self.assertIn(f"`{runtime_id}`", readme)
 
 
-class StateSnapshotCacheTests(HelmTestCase):
-    """The parse memo in `StateStore.load`, and the ways it could serve a lie.
+class StateStoreTransactionTests(HelmTestCase):
+    """What `StateStore.load` and `locked` promise, and what they cost.
 
-    Reusing a parse is only safe while every path that could invalidate it
-    actually does. These pin the three that matter: a caller mutating what it
-    was handed, a writer replacing the file, and the lock path, which must
-    never trade freshness for speed.
+    A load hands its caller a document of its own, sees every write, and the
+    lock reads the file fresh. A transaction reads the file once under the
+    lock and writes only when the document changed, so a look is cheap and a
+    concurrent writer is never lost.
     """
 
     def test_a_cache_hit_does_not_hand_back_the_cached_document(self) -> None:
@@ -405,12 +405,66 @@ class StateSnapshotCacheTests(HelmTestCase):
         with self.state.locked() as data:
             self.assertTrue(data["config"].get("landed_before_the_lock"))
 
-    def test_the_cache_actually_avoids_a_reparse(self) -> None:
-        # Without this the three above still pass with the memo deleted, and
-        # nothing would notice the speedup silently going away.
+    def test_a_transaction_reads_once_and_writes_only_a_change(self) -> None:
         self.state.save(self.state.empty())
-        self.state.load()
-        with mock.patch.object(
-            StateStore, "_read_document", side_effect=AssertionError("re-parsed")
-        ):
-            self.state.load()
+        written = self.state.state_file.stat().st_ino
+        reads = mock.patch.object(
+            StateStore, "_read_document", autospec=True, side_effect=StateStore._read_document
+        )
+        with reads as read:
+            with self.state.locked() as data:
+                data["projects"]
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.state.state_file.stat().st_ino, written, "a look rewrote the file")
+
+        with reads as read:
+            with self.state.locked() as data:
+                data["config"]["changed"] = True
+        self.assertEqual(read.call_count, 1)
+        self.assertNotEqual(self.state.state_file.stat().st_ino, written)
+        self.assertTrue(self.state.load()["config"]["changed"])
+
+    def test_an_older_indented_file_is_rewritten_once_then_left_alone(self) -> None:
+        document = self.state.empty()
+        document["config"]["kept"] = "yes"
+        self.state.directory.mkdir(parents=True, exist_ok=True)
+        self.state.state_file.write_text(
+            json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        with self.state.locked():
+            pass
+        rewritten = self.state.state_file.stat().st_ino
+        self.assertEqual(self.state.load()["config"]["kept"], "yes")
+        with self.state.locked():
+            pass
+        self.assertEqual(self.state.state_file.stat().st_ino, rewritten)
+
+    def test_a_look_at_a_fresh_root_creates_no_state_file(self) -> None:
+        self.assertFalse(self.state.state_file.exists())
+        with self.state.locked() as data:
+            data["tasks"]
+        self.assertFalse(self.state.state_file.exists())
+
+    def test_two_processes_incrementing_under_the_lock_lose_no_update(self) -> None:
+        self.state.save(self.state.empty())
+        rounds = 40
+        script = (
+            "import sys\n"
+            "from helm.state import StateStore\n"
+            "store = StateStore(sys.argv[1])\n"
+            "for _ in range(int(sys.argv[2])):\n"
+            "    with store.locked() as data:\n"
+            "        data['config']['counter'] = data['config'].get('counter', 0) + 1\n"
+        )
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        racers = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(self.state.directory), str(rounds)],
+                env=env,
+                cwd=str(REPO_ROOT),
+            )
+            for _ in range(2)
+        ]
+        for racer in racers:
+            self.assertEqual(racer.wait(timeout=120), 0)
+        self.assertEqual(self.state.load()["config"]["counter"], 2 * rounds)
