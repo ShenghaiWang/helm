@@ -344,6 +344,52 @@ class RootDriverTests(HelmTestCase):
         self.coordinator.record_worker_message(lead["id"], "status", "done with both")
         self.assertEqual(self.coordinator.stand_down_idle_foreman(project["id"])["id"], lead["id"])
 
+    def _idle_lead(self, name: str):
+        project = self._project(name)
+        lead_task = self.coordinator.create_foreman_task(project["id"])
+        lead = self.coordinator.prepare_external_worker(lead_task["id"], [sys.executable, "-c", ""])
+        with self.coordinator.store.locked() as data:
+            data["workers"][lead["id"]]["pid"] = None
+        return project, lead_task, lead
+
+    def test_a_routed_request_does_not_answer_the_leads_older_escalation(self) -> None:
+        project, lead_task, lead = self._idle_lead("unanswered")
+        self.coordinator.record_worker_message(lead["id"], "blocker", "which base?")
+        self.coordinator.record_worker_message(
+            lead["id"], "answer", "and also this", payload={"via": "route"}
+        )
+        data = self.coordinator.store.load()
+        self.assertEqual(
+            self.coordinator.lead_awaits_commander(data, data["tasks"][lead_task["id"]]),
+            "its escalation is unanswered",
+        )
+        self.coordinator.record_worker_message(
+            lead["id"], "answer", "main", payload={"via": self.coordinator.ANSWER_VIA_DRIVER}
+        )
+        data = self.coordinator.store.load()
+        self.assertEqual(self.coordinator.lead_awaits_commander(data, data["tasks"][lead_task["id"]]), "")
+
+    def test_an_unspent_gate_pair_or_unread_request_holds_a_lead_for_a_day_only(self) -> None:
+        """Held forever, a lead that never acted on them could never stand down."""
+        project, lead_task, lead = self._idle_lead("agedhold")
+        for kind, text in (
+            ("requirement", "goal: a; Done means: X; Out of scope: Y"),
+            ("solution", "approach: one; verification: tests"),
+        ):
+            with mock.patch.dict("os.environ", {"HELM_WORKER_ID": lead["id"]}):
+                self.coordinator.propose_gate(lead_task["id"], kind, text)
+            self.coordinator.decide_gate(lead_task["id"], kind, confirm=True, skip=False)
+        self.coordinator.record_worker_message(lead["id"], "answer", "a routed request", payload={"via": "route"})
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        with self.coordinator.store.locked() as data:
+            for gate in data["tasks"][lead_task["id"]]["gates"].values():
+                if isinstance(gate, dict):
+                    gate["proposed_at"] = gate["confirmed_at"] = "2020-01-01T00:00:00Z"
+        self.assertIsNone(self.coordinator.stand_down_idle_foreman(project["id"]))
+        with self.coordinator.store.locked() as data:
+            data["messages"][-1]["created_at"] = "2020-01-01T00:00:00Z"
+        self.assertEqual(self.coordinator.stand_down_idle_foreman(project["id"])["id"], lead["id"])
+
     def test_standing_down_picks_the_idle_lead_not_the_waiting_one(self) -> None:
         project = self._project("twoleads")
         leads = []

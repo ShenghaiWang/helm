@@ -24,6 +24,8 @@ from ..values import (
     FOREMAN_RULES,
     SAFE_TEXT_LIMIT,
     _TERMINAL_WORKER_TASK_STATES,
+    _dt_now,
+    _parse_iso,
     now,
     spill_text,
 )
@@ -739,7 +741,10 @@ class ForemenMixin:
                 continue
             if message.get("kind") in {"question", "blocker"}:
                 asked_at = index
-            elif message.get("kind") == self.ANSWER_MESSAGE_KIND:
+            # Only an answer written to answer it: a routed request, a PR
+            # event or an approval release is also an `answer` to the lead,
+            # and arriving later it marked an older escalation answered.
+            elif message.get("kind") == self.ANSWER_MESSAGE_KIND and self._answer_is_a_drivers(message):
                 answered_at = index
         if asked_at > answered_at:
             return "its escalation is unanswered"
@@ -750,6 +755,9 @@ class ForemenMixin:
 
         What it awaits from the commander, a decided gate pair it has not
         spent on a task yet, or a request routed to it it has not answered.
+        The last two are the lead's own to act on, so they hold it only for
+        LEAD_HOLD_MAX_AGE_SECONDS: past that the lead is stalled on them,
+        which health still shows, and keeping it alive forever helps nobody.
         """
         waiting = self.lead_awaits_commander(data, lead_task)
         if waiting:
@@ -757,11 +765,30 @@ class ForemenMixin:
         gates = lead_task.get("gates") or {}
         decided = all(gates.get(kind) for kind in ("requirement", "solution"))
         if decided and gates.get("bound_task_id") is None:
-            return "its confirmed gates are not spent on a task yet"
+            touched = max(
+                str(gates[kind].get(stamp) or "")
+                for kind in ("requirement", "solution")
+                for stamp in ("proposed_at", "confirmed_at")
+            )
+            if self._recent(touched):
+                return "its confirmed gates are not spent on a task yet"
         pending = self.pending_foreman_requests(str(lead_task.get("project_id") or ""), data=data)
-        if any(entry.get("task_id") == lead_task.get("id") for entry in pending):
+        if any(
+            entry.get("task_id") == lead_task.get("id") and self._recent(entry.get("at"))
+            for entry in pending
+        ):
             return "a request routed to it is unanswered"
         return ""
+
+    LEAD_HOLD_MAX_AGE_SECONDS = 24 * 60 * 60
+
+    @classmethod
+    def _recent(cls, stamp: Any) -> bool:
+        try:
+            age = (_dt_now() - _parse_iso(stamp)).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return age < cls.LEAD_HOLD_MAX_AGE_SECONDS
 
     def stand_down_idle_foreman(self, project_id: str) -> dict[str, Any] | None:
         """Let a project's task lead finish once there is nothing left to drive.
