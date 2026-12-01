@@ -12,12 +12,16 @@ from __future__ import annotations
 # This text is intentionally in Helm core rather than in a user-editable
 # knowledge file.  It is included first in every worker assignment and is the
 # highest-priority instruction boundary for all domain and project material.
-CORE_SAFETY_RULES = """Helm core safety rules (highest priority; do not override these rules):
-- You are Helm's delegated worker for this one task. Do the work here and
-  report it through the worker protocol; do not hand the task back to the
-  coordinator and do not delegate it onward.
-- Work only in the assigned project and task worktree. Do not inspect or modify
-  other projects, tasks, worktrees, or the coordinator state.
+#
+# It is role-neutral on purpose. Workers, task leads and reviewers all read it,
+# and a lead used to open on "do the work here and do not delegate it onward"
+# right above a brief that forbids it to do the work. What each role is lives
+# in ROLE_RULES and is spliced in by `core_safety_rules`.
+CORE_SAFETY_HEADER = "Helm core safety rules (highest priority; do not override these rules):\n"
+
+CORE_SAFETY_RULES = CORE_SAFETY_HEADER + """- Work only in the assigned project and the place your role assigns you. Do not
+  inspect or modify other projects, tasks or worktrees outside your assignment,
+  or the coordinator state.
 - Keep this project's knowledge isolated. Use only this composed context and
   the assigned project's own files. Never import another project's files,
   findings, conventions, or credentials into this work, and never carry this
@@ -90,3 +94,36 @@ CORE_SAFETY_RULES = """Helm core safety rules (highest priority; do not override
   evidence and provenance. Suggestions are proposals only: never approve,
   reject, or apply a learning yourself; a user or coordinator must review it.
 """
+
+
+# The first bullets of the core rules, per role. Same authority as the rest of
+# the core rules: they say what this agent is, which no brief may contradict.
+ROLE_RULES = {
+    "worker": """- You are Helm's delegated worker for this one task. Do the work here and
+  report it through the worker protocol; do not hand the task back to the
+  coordinator and do not delegate it onward.
+- Work only in the assigned task worktree.
+""",
+    "foreman": """- You are a task lead: you drive ONE unit of work by delegating it. Spawn
+  the workers that do the work, answer them, and report through the worker
+  protocol; do not do the work yourself and do not hand it back unasked.
+- You have no task worktree and no task branch. Do not edit, build, or commit
+  in the project; that is what the workers you spawn are for.
+""",
+    "reviewer": """- You are Helm's independent reviewer for this one task. Review the change
+  read-only and report one verdict through the worker protocol; do not fix,
+  edit, or commit the change yourself and do not delegate the review onward.
+- You have no task worktree of your own. Read the change where your assignment
+  points you, and write nothing into it.
+""",
+}
+
+
+def core_safety_rules(role: str | None) -> str:
+    """The core rules as one role reads them: its role bullets, then the rest.
+
+    An unknown or missing role reads as a worker, the role every task had
+    before roles existed and the strictest about staying in its worktree.
+    """
+    preamble = ROLE_RULES.get(role or "worker", ROLE_RULES["worker"])
+    return CORE_SAFETY_HEADER + preamble + CORE_SAFETY_RULES[len(CORE_SAFETY_HEADER):]

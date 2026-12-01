@@ -14,7 +14,7 @@ from unittest import mock
 
 from helm import cli
 from helm.core import (
-    CORE_SAFETY_RULES,
+    core_safety_rules,
     FOREMAN_RULES,
     SKILL_CONTENT_LIMIT,
     Coordinator,
@@ -93,7 +93,7 @@ class DomainsSkillsTests(HelmTestCase):
         self.assertEqual(context["domain"]["knowledge"], "domain facts")
         self.assertFalse(context["context_sections"][2]["exists"])
         self.assertEqual(context["context_sections"][3]["content"], "project-specific facts")
-        self.assertEqual(context["safety_rules"]["content"], CORE_SAFETY_RULES)
+        self.assertEqual(context["safety_rules"]["content"], core_safety_rules("worker"))
         self.assertEqual(worker["agent_id"], "default")
         self.assertEqual(Path(worker["context_file"]).stat().st_mode & 0o777, 0o600)
 

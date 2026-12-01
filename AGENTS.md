@@ -26,7 +26,7 @@ and help get it rotated. A leak nobody is told about cannot be revoked, and the
 transcript is not the only copy — anything in context has already gone to the
 model provider.
 
-The same rule is in `CORE_SAFETY_RULES` in `helm/core.py`, so every agent Helm
+The same rule is in `CORE_SAFETY_RULES` in `helm/policy.py`, so every agent Helm
 starts inherits it. Keep the two in step.
 
 ## Root and project boundaries

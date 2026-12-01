@@ -368,7 +368,8 @@ class WorkerProtocolTests(HelmTestCase):
         context = Path(self.temp.name) / "context.json"
 
         driving = self.coordinator._worker_prompt(project, foreman, context)
-        self.assertIn("You are the foreman", driving)
+        self.assertIn("You are the task lead for", driving)
+        self.assertNotIn("foreman", driving.split("Assignment:")[0])
         self.assertNotIn("delegated worker", driving)
         self.assertNotIn("work only in the assigned worktree", driving)
 
