@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Drive the real `helm` CLI end to end inside a throwaway Helm root.
+
+Every flow runs `python -m helm` from this checkout as a subprocess against a
+sandbox root built with `helm init`, with fake agents standing in for real
+agent CLIs. Nothing here imports Helm, so what passes is what a commander's
+shell would see. Usage:
+
+    python3.11 tools/verify/helm_verify.py all                 # every flow, fresh sandbox, teardown
+    python3.11 tools/verify/helm_verify.py new                 # prints SANDBOX=<dir>
+    python3.11 tools/verify/helm_verify.py flow <dir> <name>   # one flow; PASS/FAIL lines, exit 0/1
+    python3.11 tools/verify/helm_verify.py helm <dir> -- <helm args>
+    python3.11 tools/verify/helm_verify.py teardown <dir>      # kill its workers, keep evidence, remove it
+    python3.11 tools/verify/helm_verify.py flows               # list flow names
+
+Flows: doctor, small, reject, gates, rebase, skillsets, pending, isolation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+MARKER = ".helm-verify-sandbox"
+PROJECT = "demo"
+APPROVE = "APPROVED -- reads correctly"
+REJECT = "CHANGES-REQUESTED -- the file needs a trailing summary line"
+
+
+class Failed(Exception):
+    pass
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        raise Failed(f"git {' '.join(args)} in {cwd}: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def protected_roots() -> set[Path]:
+    """The checkout this script ships in, and the main checkout it is a worktree of."""
+    roots = {CHECKOUT}
+    common = subprocess.run(
+        ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True, capture_output=True,
+    ).stdout.strip()
+    if common:
+        roots.add(Path(common).resolve().parent)
+    return roots
+
+
+def guard(sandbox: Path) -> Path:
+    """Return the sandbox's Helm root, or refuse anything that is not a sandbox."""
+    sandbox = sandbox.resolve()
+    if not (sandbox / MARKER).is_file():
+        raise SystemExit(f"REFUSED: {sandbox} has no {MARKER}; only `helm_verify.py new` sandboxes are driven")
+    root = (sandbox / "root").resolve()
+    for real in protected_roots():
+        if root == real or real in root.parents or root in real.parents:
+            raise SystemExit(f"REFUSED: sandbox root {root} overlaps the real Helm checkout {real}")
+    return root
+
+
+def helm_env(root: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HELM_", "HERDR_"))}
+    env.update({
+        "HELM_ROOT": str(root),
+        "HELM_STATE_DIR": str(root / "state"),
+        "HERDR_ENV": "0",
+        "HELM_HC": "0",
+        "HELM_AGENT": "none",
+        "HELM_NO_COLOR": "1",
+        "PYTHONPATH": str(CHECKOUT),
+    })
+    return env
+
+
+class Sandbox:
+    def __init__(self, path: Path) -> None:
+        self.path = path.resolve()
+        self.root = guard(self.path)
+        self.project = self.root / "projects" / PROJECT
+        self.evidence = self.path / "evidence"
+        self.evidence.mkdir(exist_ok=True)
+
+    def helm(self, *args: str, as_worker: str | None = None) -> subprocess.CompletedProcess:
+        env = helm_env(self.root)
+        if as_worker:
+            env["HELM_WORKER_ID"] = as_worker
+        proc = subprocess.run(
+            [sys.executable, "-m", "helm", *args],
+            cwd=self.path, env=env, text=True, capture_output=True, timeout=300,
+        )
+        who = f" (as {as_worker})" if as_worker else ""
+        with (self.evidence / "transcript.log").open("a", encoding="utf-8") as log:
+            log.write(f"$ helm {shlex.join(args)}{who}\n{proc.stdout}{proc.stderr}[exit {proc.returncode}]\n\n")
+        return proc
+
+    def state(self) -> dict:
+        return json.loads((self.root / "state" / "state.json").read_text(encoding="utf-8"))
+
+    def task(self, task_id: str) -> dict:
+        live = self.state()["tasks"].get(task_id)
+        if live is not None:
+            return live
+        return json.loads((self.root / "state" / "archive" / "tasks" / f"{task_id}.json").read_text())
+
+    def workers_of(self, task_id: str) -> list[dict]:
+        return [w for w in self.state().get("workers", {}).values() if w.get("task_id") == task_id]
+
+
+class Flow:
+    def __init__(self, name: str, sb: Sandbox) -> None:
+        self.name, self.sb, self.failures = name, sb, 0
+
+    def known(self, ok: bool, what: str, issue: str) -> None:
+        """A Helm defect this run documents without failing on; flips to PASS once fixed."""
+        if ok:
+            print(f"PASS {self.name}: {what} (known issue fixed: drop the KNOWN mark)")
+        else:
+            print(f"KNOWN {self.name}: {what} -- {issue}")
+
+    def check(self, ok: bool, what: str, detail: str = "") -> bool:
+        print(f"{'PASS' if ok else 'FAIL'} {self.name}: {what}" + ("" if ok or not detail else f"\n     {detail}"))
+        if not ok:
+            self.failures += 1
+        return ok
+
+    def run(self, *args: str, expect: int | None = 0, as_worker: str | None = None,
+            what: str = "", says: str = "") -> subprocess.CompletedProcess:
+        proc = self.sb.helm(*args, as_worker=as_worker)
+        label = what or f"helm {' '.join(args[:2])} exits {expect}"
+        out = (proc.stdout + proc.stderr).strip()
+        if expect is not None:
+            self.check(proc.returncode == expect, f"{label} (got {proc.returncode})", " | ".join(out.splitlines()[-3:]))
+        if says:
+            self.check(says in out, f"{label}: output says {says!r}", " | ".join(out.splitlines()[-3:]))
+        return proc
+
+    def refused(self, *args: str, says: str, what: str, as_worker: str | None = None) -> None:
+        """A refusal is exit 2 plus the reason Helm gives, so a crash cannot pass as one."""
+        self.run(*args, expect=2, as_worker=as_worker, what=what, says=says)
+
+    def must(self, *args: str, **kw) -> subprocess.CompletedProcess:
+        proc = self.run(*args, **kw)
+        if kw.get("expect", 0) is not None and proc.returncode != kw.get("expect", 0):
+            raise Failed(f"cannot continue after helm {' '.join(args[:2])}")
+        return proc
+
+    def create(self, brief: str, *extra: str, as_worker: str | None = None) -> str:
+        proc = self.must("task", "create", "--project", PROJECT, "--brief", brief, *extra,
+                         as_worker=as_worker, what=f"task create {' '.join(extra[:2])}")
+        match = re.search(r"Created task (t-[0-9a-f]+)", proc.stdout)
+        if not match:
+            raise Failed(f"no task id in: {proc.stdout!r}")
+        return match.group(1)
+
+    def work(self, task_id: str, filename: str) -> None:
+        self.must("worker", "launch", task_id, "--no-herdr",
+                  "--command", fake_agent_command(self.sb.root, "work", filename), what="fake worker launch")
+        task = self.sb.task(task_id)
+        self.check(task["status"] == "completed", f"task {task_id} completed after the fake worker (status={task['status']})")
+        kinds = [m.get("kind") for m in self.sb.state().get("messages", []) if m.get("task_id") == task_id]
+        self.check("result" in kinds, "worker protocol result recorded on the task", str(kinds))
+        tip = git(Path(task["workspace"]), "rev-parse", "HEAD")
+        files = git(Path(task["workspace"]), "show", "--name-only", "--format=", tip)
+        self.check(filename in files.split(), f"task branch tip {tip[:8]} commits {filename}", files)
+
+    def review(self, task_id: str, reviewer: str, expect: int) -> None:
+        self.must("review", task_id, "--reviewer-agent", reviewer, "--timeout", "90",
+                  expect=expect, what=f"review with {reviewer} exits {expect}")
+
+
+def fake_agent_command(root: Path, *args: str) -> str:
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), "fake-agent", str(root), *args])
+
+
+def fake_agent(argv: list[str]) -> int:
+    """Stand-in for an agent CLI: does the brief's work and reports through the worker protocol."""
+    argv = argv[1:]
+    mode = argv[0]
+    context_file = Path(os.environ["HELM_CONTEXT_FILE"])
+    if mode == "idle":
+        for _ in range(600):
+            if not context_file.exists():
+                break
+            time.sleep(1)
+        return 0
+    context = json.loads(context_file.read_text(encoding="utf-8"))
+    report = shlex.split(context["reporting"]["command"])
+
+    def push(kind: str, text: str) -> None:
+        subprocess.run([*report, "--type", kind, "--text", text], check=True)
+
+    if mode == "work":
+        name = argv[1]
+        Path(name).write_text(f"written by {os.environ['HELM_WORKER_ID']}\n", encoding="utf-8")
+        subprocess.run(["git", "add", name], check=True)
+        subprocess.run(["git", "-c", "user.name=Fake Agent", "-c", "user.email=fake@example.invalid",
+                        "commit", "-qm", f"add {name}"], check=True)
+        push("status", f"committed {name}")
+        push("result", f"added {name}")
+    elif mode == "review":
+        push("result", argv[1])
+    return 0
+
+
+def new_sandbox(parent: str | None = None) -> Path:
+    if sys.version_info < (3, 10):
+        raise SystemExit("helm needs Python >= 3.10; run this script with python3.11")
+    path = Path(tempfile.mkdtemp(prefix="helm-verify-", dir=parent)).resolve()
+    (path / MARKER).write_text("throwaway Helm root for verify-helm\n", encoding="utf-8")
+    root = path / "root"
+    guard(path)
+    init = subprocess.run([sys.executable, "-m", "helm", "init", str(root)],
+                          env=helm_env(root), text=True, capture_output=True)
+    if init.returncode != 0:
+        raise SystemExit(f"helm init failed: {init.stderr}")
+    project = root / "projects" / PROJECT
+    project.mkdir()
+    git(project, "init", "-q", "-b", "main")
+    git(project, "config", "user.name", "Verify")
+    git(project, "config", "user.email", "verify@example.invalid")
+    (project / "README.md").write_text("throwaway project for verify-helm\n", encoding="utf-8")
+    git(project, "add", "README.md")
+    git(project, "commit", "-qm", "initial")
+    profiles = [
+        {"id": "fake-reviewer", "command": shlex.split(fake_agent_command(root, "review", APPROVE))},
+        {"id": "fake-rejecter", "command": shlex.split(fake_agent_command(root, "review", REJECT))},
+    ]
+    (root / "agents.json").write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------- flows
+
+
+def flow_doctor(f: Flow) -> None:
+    proc = f.run("doctor", what="helm doctor exits 0")
+    f.check(re.search(r"^0 errors", proc.stdout, re.M) is not None, "doctor reports 0 errors",
+            proc.stdout.strip().splitlines()[-1] if proc.stdout else proc.stderr)
+    proc = f.run("doctor", "--project", PROJECT, what="helm doctor --project exits 0")
+    listed = f.run("project", "list", what="project list exits 0")
+    f.check(f"({PROJECT})" in listed.stdout, f"project {PROJECT} discovered under projects/")
+
+
+def flow_small(f: Flow) -> None:
+    task = f.create("add a greeting file", "--shape", "small", "--shape-reason", "one new text file")
+    record = f.sb.task(task)
+    f.check(record.get("shape") == "small", "shape small recorded", str(record.get("shape")))
+    f.must("task", "allocate", task, what="task allocate exits 0")
+    record = f.sb.task(task)
+    f.check(Path(record["workspace"]).is_dir() and git(f.sb.project, "rev-parse", "--verify", "-q",
+            f"refs/heads/{record['branch']}", check=False) != "", f"worktree and branch {record['branch']} exist")
+    f.work(task, "greeting.txt")
+    tip = git(Path(record["workspace"]), "rev-parse", "HEAD")
+    f.refused("task", "approve", task, says="needs an independent APPROVED review",
+              what="approve before any review is refused")
+    f.refused("task", "merge", task, says="merge requires an explicit helm task approve",
+              what="merge before approve is refused")
+    f.check(git(f.sb.project, "rev-parse", "main") != tip, "the refused merge did not move main")
+    f.review(task, "fake-reviewer", 0)
+    f.must("task", "approve", task, "--note", "verify-helm", what="task approve exits 0")
+    f.must("task", "merge", task, what="task merge exits 0")
+    f.check(git(f.sb.project, "rev-parse", "main") == tip, f"project main fast-forwarded to task tip {tip[:8]}")
+    f.check((f.sb.project / "greeting.txt").is_file(), "greeting.txt present in the project checkout")
+    f.check(f.sb.task(task)["status"] == "merged", f"task status merged (got {f.sb.task(task)['status']})")
+    f.must("task", "cleanup", task, what="task cleanup exits 0")
+    f.check(not Path(record["workspace"]).exists(), "task worktree removed")
+    f.check(git(f.sb.project, "branch", "--list", record["branch"]) == "", "task branch deleted")
+    f.check((f.sb.root / "state" / "archive" / "tasks" / f"{task}.json").is_file(), "record archived")
+    f.run("inspect", task, what="helm inspect reads the archived task")
+
+
+def flow_reject(f: Flow) -> None:
+    task = f.create("add a notes file", "--shape", "small", "--shape-reason", "one new text file")
+    f.work(task, "notes.txt")
+    f.run("review", task, "--reviewer-agent", "fake-rejecter", "--timeout", "90", expect=1,
+          what="review with fake-rejecter exits 1", says="round 1: changes-requested")
+    reviews = [t for t in f.sb.state()["tasks"].values() if t.get("reviews") == task]
+    texts = [m.get("text", "") for m in f.sb.state()["messages"]
+             if m.get("task_id") in {r["id"] for r in reviews} and m.get("kind") == "result"]
+    f.check(any(t.startswith("CHANGES-REQUESTED") for t in texts),
+            "the reviewer task's CHANGES-REQUESTED result is recorded", str(texts))
+    f.refused("task", "approve", task, says="CHANGES-REQUESTED",
+              what="approve refused after CHANGES-REQUESTED")
+
+
+def flow_gates(f: Flow) -> None:
+    proc = f.must("lead", PROJECT, "--no-herdr", "--brief", "verify the gates",
+                  "--command", fake_agent_command(f.sb.root, "idle"), what="lead appointed with an idle fake agent")
+    leads = [t for t in f.sb.state()["tasks"].values()
+             if t.get("role") == "foreman" and t.get("status") not in ("completed", "failed", "stopped")]
+    if not f.check(len(leads) >= 1, "a lead task is recorded", proc.stdout):
+        raise Failed("no lead")
+    lead_task = leads[-1]["id"]
+    lead = next(w["id"] for w in f.sb.workers_of(lead_task) if not w.get("ended_at"))
+    try:
+        f.refused("task", "create", "--project", PROJECT, "--brief", "standard change",
+                  "--shape", "standard", "--shape-reason", "ordinary feature", as_worker=lead,
+                  says="requirement gate has not been proposed",
+                  what="lead's standard task refused before the gates")
+        f.must("gate", "propose", lead_task, "--type", "requirement", "--text",
+               "goal: add a standard file; Done means: file merged; Out of scope: anything else",
+               as_worker=lead, what="lead proposes requirement")
+        f.must("gate", "decide", lead_task, "--type", "requirement", "--confirm", what="root confirms requirement")
+        f.must("gate", "propose", lead_task, "--type", "solution", "--text",
+               "approach: one commit adding the file; verification: review", as_worker=lead,
+               what="lead proposes solution")
+        f.must("gate", "decide", lead_task, "--type", "solution", "--confirm", what="root confirms solution")
+        task = f.create("standard change", "--shape", "standard", "--shape-reason", "ordinary feature",
+                        as_worker=lead)
+        bound = (f.sb.task(lead_task).get("gates") or {}).get("bound_task_id")
+        f.check(bound == task, f"gates.bound_task_id on the lead is {task} (got {bound})")
+        f.refused("task", "create", "--project", PROJECT, "--brief", "second change",
+                  "--shape", "standard", "--shape-reason", "ordinary", as_worker=lead,
+                  says="already authorized task", what="a second task on the spent pair is refused")
+        f.refused("gate", "decide", lead_task, "--type", "requirement", "--confirm", as_worker=lead,
+                  says="an agent cannot authorize it", what="a lead cannot decide its own gate")
+    finally:
+        f.run("worker", "stop", lead, "--reason", "verify-helm teardown of fake lead", what="fake lead stopped")
+        time.sleep(1)
+        f.known(not fake_agent_pids(f.sb.root), "worker stop ends the lead's agent process",
+                "stop signals only the runner pid, so a --no-herdr agent child outlives it; teardown kills it")
+
+
+def fake_agent_pids(root: Path) -> list[int]:
+    """Live fake agents launched for this sandbox; each carries the sandbox root in its argv."""
+    listing = subprocess.run(["ps", "-ax", "-o", "pid=,command="], text=True, capture_output=True).stdout
+    needle = f"fake-agent {root} "
+    return [int(line.split()[0]) for line in listing.splitlines() if needle in line]
+
+
+def flow_rebase(f: Flow) -> None:
+    first = f.create("add alpha", "--shape", "small", "--shape-reason", "one file")
+    second = f.create("add beta", "--shape", "small", "--shape-reason", "one file", "--new")
+    for task, name in ((first, "alpha.txt"), (second, "beta.txt")):
+        f.work(task, name)
+        f.review(task, "fake-reviewer", 0)
+        f.must("task", "approve", task, what=f"approve {name}")
+    f.must("task", "merge", first, what="first merge fast-forwards")
+    f.refused("task", "merge", second, says="cannot fast-forward",
+              what="plain merge refused once the base moved")
+    f.must("task", "merge", second, "--rebase", what="merge --rebase exits 0")
+    f.check((f.sb.project / "alpha.txt").is_file() and (f.sb.project / "beta.txt").is_file(),
+            "main holds both alpha.txt and beta.txt")
+    parents = git(f.sb.project, "log", "--format=%s", "-3", "main").splitlines()
+    f.check(parents[:2] == ["add beta.txt", "add alpha.txt"], f"main history is linear: {parents}")
+    for task in (first, second):
+        f.run("task", "cleanup", task, what=f"cleanup {task}")
+
+
+def flow_skillsets(f: Flow) -> None:
+    f.refused("task", "create", "--project", PROJECT, "--brief", "method", "--shape", "small",
+              "--shape-reason", "x", "--skill-set", "pstack", says="prefs set skills.sets",
+              what="a skill set the root has not enabled is refused")
+    f.must("prefs", "set", "skills.sets", "pstack", what="prefs set skills.sets pstack")
+    shown = f.run("prefs", "show", what="prefs show exits 0")
+    f.check("pstack" in shown.stdout, "prefs show lists pstack")
+    prefs = json.loads((f.sb.root / "preferences.json").read_text())
+    f.check("pstack" in json.dumps(prefs), "preferences.json in the sandbox root records it")
+    task = f.create("method", "--shape", "small", "--shape-reason", "x", "--skill-set", "pstack")
+    inspected = f.run("inspect", task, what="inspect exits 0")
+    f.check("pstack" in inspected.stdout or "pstack" in json.dumps(f.sb.task(task)),
+            "the task records skill set pstack")
+    f.must("prefs", "unset", "skills.sets", what="prefs unset skills.sets")
+
+
+def flow_pending(f: Flow) -> None:
+    f.run("pending", "--changes", what="pending --changes primes")
+    task = f.create("add pending probe", "--shape", "small", "--shape-reason", "one file")
+    f.work(task, "probe.txt")
+    first = f.run("pending", "--changes", what="pending --changes after a result")
+    f.check(task in first.stdout, f"--changes announces the new result for {task}", first.stdout.strip())
+    second = f.run("pending", "--changes", what="pending --changes again")
+    f.check(task not in second.stdout, "a second --changes does not repeat it", second.stdout.strip())
+    full = f.run("pending", what="pending exits 0")
+    f.check(task in full.stdout, "plain pending still lists the owed report")
+    f.must("ack", PROJECT, what="ack the project")
+    after = f.run("pending", what="pending after ack")
+    f.check(task not in after.stdout, "ack clears the owed report", after.stdout.strip())
+
+
+def flow_isolation(f: Flow) -> None:
+    for real in sorted(protected_roots()):
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "helm", str(real), "--", "status"],
+                              text=True, capture_output=True)
+        f.check(proc.returncode != 0 and "REFUSED" in proc.stderr + proc.stdout,
+                f"driving the real checkout {real} is refused")
+    env = helm_env(f.sb.root)
+    f.check(env["HERDR_ENV"] == "0" and "HELM_WORKER_ID" not in env and "HELM_AUTHORITY" not in env,
+            "helm runs with Herdr off and no inherited worker marker or capability")
+    f.run("status", what="helm status exits 0")
+    project_root = Path(f.sb.state()["projects"][PROJECT]["root"]).resolve()
+    f.check(project_root == f.sb.project, f"the registered project root is the sandbox's ({project_root})")
+
+
+FLOWS = {
+    "doctor": flow_doctor,
+    "small": flow_small,
+    "reject": flow_reject,
+    "gates": flow_gates,
+    "rebase": flow_rebase,
+    "skillsets": flow_skillsets,
+    "pending": flow_pending,
+    "isolation": flow_isolation,
+}
+
+
+def run_flow(sb: Sandbox, name: str) -> bool:
+    flow = Flow(name, sb)
+    try:
+        FLOWS[name](flow)
+    except Failed as exc:
+        flow.check(False, f"aborted: {exc}")
+    print(f"FLOW {name} {'PASS' if flow.failures == 0 else 'FAIL'}")
+    return flow.failures == 0
+
+
+def teardown(path: Path, keep: Path | None = None) -> Path:
+    sb = Sandbox(path)
+    runners = subprocess.run(["ps", "-ax", "-o", "pid=,command="], text=True, capture_output=True).stdout
+    ours = {int(line.split()[0]) for line in runners.splitlines()
+            if str(sb.root) in line and " -m helm " in line}
+    for pid in sorted(ours | set(fake_agent_pids(sb.root))):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    keep = keep or Path(tempfile.gettempdir()) / f"{sb.path.name}-evidence"
+    if keep.exists():
+        shutil.rmtree(keep)
+    shutil.copytree(sb.evidence, keep)
+    shutil.copy2(sb.root / "state" / "state.json", keep / "state.json")
+    shutil.rmtree(sb.path, ignore_errors=True)
+    return keep
+
+
+def leaked_ids(task_ids: list[str]) -> list[str]:
+    """Sandbox task ids that appear in a real root's state: proof a run escaped its sandbox."""
+    leaked = []
+    for real in protected_roots():
+        state = real / "state" / "state.json"
+        if state.is_file():
+            text = state.read_text(encoding="utf-8", errors="replace")
+            leaked += [task_id for task_id in task_ids if task_id in text]
+    return leaked
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    command, rest = argv[0], argv[1:]
+    if command == "fake-agent":
+        return fake_agent(rest)
+    if command == "flows":
+        print(" ".join(FLOWS))
+        return 0
+    if command == "new":
+        print(f"SANDBOX={new_sandbox(rest[0] if rest else None)}")
+        return 0
+    if command == "helm":
+        if "--" not in rest:
+            raise SystemExit("usage: helm_verify.py helm <sandbox> -- <helm args>")
+        split = rest.index("--")
+        proc = Sandbox(Path(rest[0])).helm(*rest[split + 1:])
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        print(f"[exit {proc.returncode}]", file=sys.stderr)
+        return proc.returncode
+    if command == "flow":
+        sb = Sandbox(Path(rest[0]))
+        names = rest[1:] or list(FLOWS)
+        unknown = [n for n in names if n not in FLOWS]
+        if unknown:
+            raise SystemExit(f"unknown flow(s): {unknown}; known: {' '.join(FLOWS)}")
+        return 0 if all([run_flow(sb, n) for n in names]) else 1
+    if command == "teardown":
+        keep = teardown(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else None)
+        print(f"EVIDENCE={keep}")
+        return 0
+    if command == "all":
+        path = new_sandbox()
+        print(f"SANDBOX={path}")
+        sb = Sandbox(path)
+        names = rest or list(FLOWS)
+        results = {name: run_flow(sb, name) for name in names}
+        ids = list(sb.state()["tasks"]) + [p.stem for p in (sb.root / "state" / "archive" / "tasks").glob("*.json")]
+        leaked = leaked_ids(ids)
+        untouched = not leaked
+        print(f"{'PASS' if untouched else 'FAIL'} all: none of {len(ids)} sandbox task ids appear "
+              f"in the real root's state{f' (leaked: {leaked})' if leaked else ''}")
+        keep = teardown(path)
+        print(f"EVIDENCE={keep}")
+        passed = sum(results.values())
+        print(f"SUMMARY {passed}/{len(results)} flows passed")
+        return 0 if passed == len(results) and untouched else 1
+    raise SystemExit(f"unknown command {command}; see --help")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
