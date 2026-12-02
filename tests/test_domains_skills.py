@@ -945,13 +945,28 @@ class DomainsSkillsTests(HelmTestCase):
         self.assertIn("Non-goals", spec)
 
     def test_helm_ships_no_skills_of_its_own(self) -> None:
-        """Helm reads skills; it does not supply them to managed projects."""
+        """Helm reads skills; it does not supply them to managed projects.
+
+        The one exception is tooling for developing Helm itself, kept in this
+        repository's own `.claude/skills/`. Helm discovers skills only in the
+        selected project, and this repository is a Helm root, never a project,
+        so nothing there is composed into a worker or written by `helm init`.
+        Each such skill is listed here by path, so a new one is a decision.
+        """
+        helm_dev_skills = {".claude/skills/verify-helm/SKILL.md"}
         tracked = subprocess.run(
-            ["git", "ls-files"], text=True, stdout=subprocess.PIPE, check=True
+            ["git", "ls-files"], cwd=REPO_ROOT, text=True, stdout=subprocess.PIPE, check=True
         ).stdout.splitlines()
-        self.assertEqual(
-            [p for p in tracked if p.endswith("SKILL.md")], []
-        )
+        self.assertEqual({p for p in tracked if p.endswith("SKILL.md")}, helm_dev_skills)
+        for path in helm_dev_skills:
+            self.assertEqual(Path(path).parts[:2], (".claude", "skills"))
+
+        root = Path(self.temp.name) / "fresh-root"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("HELM_", "HERDR_"))}
+        subprocess.run([sys.executable, "-m", "helm", "init", str(root)], cwd=REPO_ROOT,
+                       env={**env, "PYTHONPATH": str(REPO_ROOT)}, check=True, capture_output=True)
+        self.assertTrue((root / "projects").is_dir())
+        self.assertEqual(sorted(root.rglob("SKILL.md")), [])
 
     def test_cli_skills_lists_them_and_exits_nonzero_on_a_problem(self) -> None:
         root, project = self._skill_project("clicskills")

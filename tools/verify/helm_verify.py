@@ -10,7 +10,7 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py new                 # prints SANDBOX=<dir>
     python3.11 tools/verify/helm_verify.py flow <dir> <name>   # one flow; PASS/FAIL lines, exit 0/1
     python3.11 tools/verify/helm_verify.py helm <dir> -- <helm args>
-    python3.11 tools/verify/helm_verify.py teardown <dir>      # kill its workers, keep evidence, remove it
+    python3.11 tools/verify/helm_verify.py teardown <dir> [<keep>]  # kill its workers, keep evidence, remove it
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
 Flows: doctor, small, reject, gates, rebase, skillsets, pending, isolation.
@@ -32,6 +32,7 @@ from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 MARKER = ".helm-verify-sandbox"
+EVIDENCE_MARKER = ".helm-verify-evidence"
 PROJECT = "demo"
 APPROVE = "APPROVED -- reads correctly"
 REJECT = "CHANGES-REQUESTED -- the file needs a trailing summary line"
@@ -41,8 +42,21 @@ class Failed(Exception):
     pass
 
 
+class Interrupted(Exception):
+    """SIGINT or SIGTERM arrived; unwinding runs the teardown in `finally`."""
+
+
+def clean_env() -> dict[str, str]:
+    """The environment every subprocess gets: nothing inherited may point Helm or git elsewhere.
+
+    GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG* and the rest would send
+    the harness's git calls, and Helm's, into whatever repository set them.
+    """
+    return {k: v for k, v in os.environ.items() if not k.startswith(("HELM_", "HERDR_", "GIT_"))}
+
+
 def git(cwd: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", "-C", str(cwd), *args], text=True, capture_output=True)
+    proc = subprocess.run(["git", "-C", str(cwd), *args], text=True, capture_output=True, env=clean_env())
     if check and proc.returncode != 0:
         raise Failed(f"git {' '.join(args)} in {cwd}: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -51,29 +65,36 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
 def protected_roots() -> set[Path]:
     """The checkout this script ships in, and the main checkout it is a worktree of."""
     roots = {CHECKOUT}
-    common = subprocess.run(
-        ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        text=True, capture_output=True,
-    ).stdout.strip()
+    common = git(CHECKOUT, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
     if common:
         roots.add(Path(common).resolve().parent)
     return roots
 
 
+def refuse_overlap(path: Path, what: str, above_ok: bool = False) -> Path:
+    """Resolve symlinks, then refuse a path equal to, inside, or (unless above_ok) above a protected checkout."""
+    path = path.resolve()
+    for real in protected_roots():
+        if path == real or real in path.parents or (path in real.parents and not above_ok):
+            raise SystemExit(f"REFUSED: {what} {path} overlaps the real Helm checkout {real}")
+    return path
+
+
 def guard(sandbox: Path) -> Path:
     """Return the sandbox's Helm root, or refuse anything that is not a sandbox."""
-    sandbox = sandbox.resolve()
-    if not (sandbox / MARKER).is_file():
+    sandbox = refuse_overlap(sandbox, "sandbox")
+    marker = sandbox / MARKER
+    if not marker.is_file():
         raise SystemExit(f"REFUSED: {sandbox} has no {MARKER}; only `helm_verify.py new` sandboxes are driven")
-    root = (sandbox / "root").resolve()
-    for real in protected_roots():
-        if root == real or real in root.parents or root in real.parents:
-            raise SystemExit(f"REFUSED: sandbox root {root} overlaps the real Helm checkout {real}")
-    return root
+    if marker.read_text(encoding="utf-8").strip() != str(sandbox):
+        raise SystemExit(f"REFUSED: {marker} does not name {sandbox}; `helm_verify.py new` did not write it")
+    if (sandbox / "root").is_symlink():
+        raise SystemExit(f"REFUSED: {sandbox}/root is a symlink; a sandbox's root lives inside it")
+    return refuse_overlap(sandbox / "root", "sandbox root")
 
 
 def helm_env(root: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HELM_", "HERDR_"))}
+    env = clean_env()
     env.update({
         "HELM_ROOT": str(root),
         "HELM_STATE_DIR": str(root / "state"),
@@ -84,6 +105,36 @@ def helm_env(root: Path) -> dict[str, str]:
         "PYTHONPATH": str(CHECKOUT),
     })
     return env
+
+
+#: Process groups of helm calls in flight. Each call runs in its own session, so
+#: on a signal the harness ends it and every agent it started without ever
+#: signalling its own group, which may be the caller's shell job.
+ACTIVE_GROUPS: set[int] = set()
+
+
+def run_owned(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 300) -> subprocess.CompletedProcess:
+    child = subprocess.Popen(argv, cwd=cwd, env=env, text=True, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ACTIVE_GROUPS.add(child.pid)
+    try:
+        out, err = child.communicate(timeout=timeout)
+    except BaseException:
+        kill_group(child.pid)
+        child.wait()
+        raise
+    finally:
+        ACTIVE_GROUPS.discard(child.pid)
+    return subprocess.CompletedProcess(argv, child.returncode, out, err)
+
+
+def kill_group(pgid: int, sig: int = signal.SIGTERM) -> None:
+    if pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 class Sandbox:
@@ -98,10 +149,7 @@ class Sandbox:
         env = helm_env(self.root)
         if as_worker:
             env["HELM_WORKER_ID"] = as_worker
-        proc = subprocess.run(
-            [sys.executable, "-m", "helm", *args],
-            cwd=self.path, env=env, text=True, capture_output=True, timeout=300,
-        )
+        proc = run_owned([sys.executable, "-m", "helm", *args], cwd=self.path, env=env)
         who = f" (as {as_worker})" if as_worker else ""
         with (self.evidence / "transcript.log").open("a", encoding="utf-8") as log:
             log.write(f"$ helm {shlex.join(args)}{who}\n{proc.stdout}{proc.stderr}[exit {proc.returncode}]\n\n")
@@ -216,15 +264,20 @@ def fake_agent(argv: list[str]) -> int:
     return 0
 
 
-def new_sandbox(parent: str | None = None) -> Path:
+def make_sandbox(parent: str | None = None) -> Path:
+    """Create the empty marked sandbox directory, refusing before anything exists on disk."""
     if sys.version_info < (3, 10):
         raise SystemExit("helm needs Python >= 3.10; run this script with python3.11")
-    path = Path(tempfile.mkdtemp(prefix="helm-verify-", dir=parent)).resolve()
-    (path / MARKER).write_text("throwaway Helm root for verify-helm\n", encoding="utf-8")
-    root = path / "root"
+    base = refuse_overlap(Path(parent or tempfile.gettempdir()), "sandbox parent", above_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="helm-verify-", dir=base)).resolve()
+    (path / MARKER).write_text(f"{path}\n", encoding="utf-8")
     guard(path)
-    init = subprocess.run([sys.executable, "-m", "helm", "init", str(root)],
-                          env=helm_env(root), text=True, capture_output=True)
+    return path
+
+
+def populate_sandbox(path: Path) -> None:
+    root = path / "root"
+    init = run_owned([sys.executable, "-m", "helm", "init", str(root)], cwd=path, env=helm_env(root))
     if init.returncode != 0:
         raise SystemExit(f"helm init failed: {init.stderr}")
     project = root / "projects" / PROJECT
@@ -240,6 +293,18 @@ def new_sandbox(parent: str | None = None) -> Path:
         {"id": "fake-rejecter", "command": shlex.split(fake_agent_command(root, "review", REJECT))},
     ]
     (root / "agents.json").write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+    added = Sandbox(path).helm("project", "add", PROJECT, str(project), "--id", PROJECT)
+    if added.returncode != 0:
+        raise SystemExit(f"helm project add failed: {added.stdout}{added.stderr}")
+
+
+def new_sandbox(parent: str | None = None) -> Path:
+    path = make_sandbox(parent)
+    try:
+        populate_sandbox(path)
+    except BaseException:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
     return path
 
 
@@ -395,7 +460,7 @@ def flow_pending(f: Flow) -> None:
 def flow_isolation(f: Flow) -> None:
     for real in sorted(protected_roots()):
         proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "helm", str(real), "--", "status"],
-                              text=True, capture_output=True)
+                              text=True, capture_output=True, env=clean_env())
         f.check(proc.returncode != 0 and "REFUSED" in proc.stderr + proc.stdout,
                 f"driving the real checkout {real} is refused")
     env = helm_env(f.sb.root)
@@ -428,21 +493,58 @@ def run_flow(sb: Sandbox, name: str) -> bool:
     return flow.failures == 0
 
 
+def evidence_target(sb: Sandbox, keep: Path | None) -> Path:
+    """Where teardown may copy evidence: a new or empty directory, or one a teardown made before."""
+    keep = refuse_overlap(keep or Path(tempfile.gettempdir()) / f"{sb.path.name}-evidence", "evidence directory")
+    if keep == sb.path or sb.path in keep.parents:
+        raise SystemExit(f"REFUSED: evidence directory {keep} is inside the sandbox it would outlive")
+    if keep.exists():
+        if not keep.is_dir():
+            raise SystemExit(f"REFUSED: evidence directory {keep} exists and is not a directory")
+        if any(keep.iterdir()) and not (keep / EVIDENCE_MARKER).is_file():
+            raise SystemExit(f"REFUSED: {keep} is not empty and has no {EVIDENCE_MARKER}; "
+                             "teardown replaces only evidence it wrote")
+    return keep
+
+
+def sandbox_pids(root: Path) -> set[int]:
+    """Helm runners and fake agents whose argv names this sandbox's root."""
+    listing = subprocess.run(["ps", "-ax", "-o", "pid=,command="], text=True, capture_output=True).stdout
+    runners = {int(line.split()[0]) for line in listing.splitlines() if str(root) in line and " -m helm " in line}
+    return runners | set(fake_agent_pids(root))
+
+
+def end_processes(root: Path) -> None:
+    """TERM each of the sandbox's processes with its whole group, then KILL what is left."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pgid in list(ACTIVE_GROUPS):
+            kill_group(pgid, sig)
+        for pid in sandbox_pids(root):
+            try:
+                group = os.getpgid(pid)
+                if group != os.getpgrp():
+                    kill_group(group, sig)
+                else:
+                    os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for _ in range(30):
+            if not sandbox_pids(root):
+                return
+            time.sleep(0.1)
+
+
 def teardown(path: Path, keep: Path | None = None) -> Path:
     sb = Sandbox(path)
-    runners = subprocess.run(["ps", "-ax", "-o", "pid=,command="], text=True, capture_output=True).stdout
-    ours = {int(line.split()[0]) for line in runners.splitlines()
-            if str(sb.root) in line and " -m helm " in line}
-    for pid in sorted(ours | set(fake_agent_pids(sb.root))):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    keep = keep or Path(tempfile.gettempdir()) / f"{sb.path.name}-evidence"
+    keep = evidence_target(sb, keep)
+    end_processes(sb.root)
     if keep.exists():
         shutil.rmtree(keep)
     shutil.copytree(sb.evidence, keep)
-    shutil.copy2(sb.root / "state" / "state.json", keep / "state.json")
+    (keep / EVIDENCE_MARKER).write_text(f"evidence from {sb.path}\n", encoding="utf-8")
+    state = sb.root / "state" / "state.json"
+    if state.is_file():
+        shutil.copy2(state, keep / "state.json")
     shutil.rmtree(sb.path, ignore_errors=True)
     return keep
 
@@ -456,6 +558,34 @@ def leaked_ids(task_ids: list[str]) -> list[str]:
             text = state.read_text(encoding="utf-8", errors="replace")
             leaked += [task_id for task_id in task_ids if task_id in text]
     return leaked
+
+
+def run_all(names: list[str]) -> int:
+    path = make_sandbox()
+    print(f"SANDBOX={path}", flush=True)
+    results: dict[str, bool] = {}
+    untouched = False
+    try:
+        populate_sandbox(path)
+        sb = Sandbox(path)
+        for name in names or list(FLOWS):
+            results[name] = run_flow(sb, name)
+        ids = list(sb.state()["tasks"]) + [p.stem for p in (sb.root / "state" / "archive" / "tasks").glob("*.json")]
+        leaked = leaked_ids(ids)
+        untouched = not leaked
+        print(f"{'PASS' if untouched else 'FAIL'} all: none of {len(ids)} sandbox task ids appear "
+              f"in the real root's state{f' (leaked: {leaked})' if leaked else ''}", flush=True)
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        print(f"EVIDENCE={teardown(path)}", flush=True)
+    passed = sum(results.values())
+    print(f"SUMMARY {passed}/{len(results)} flows passed")
+    return 0 if results and passed == len(results) and untouched else 1
+
+
+def interrupt(signum: int, _frame) -> None:
+    raise Interrupted(signum)
 
 
 def main(argv: list[str]) -> int:
@@ -492,23 +622,16 @@ def main(argv: list[str]) -> int:
         print(f"EVIDENCE={keep}")
         return 0
     if command == "all":
-        path = new_sandbox()
-        print(f"SANDBOX={path}")
-        sb = Sandbox(path)
-        names = rest or list(FLOWS)
-        results = {name: run_flow(sb, name) for name in names}
-        ids = list(sb.state()["tasks"]) + [p.stem for p in (sb.root / "state" / "archive" / "tasks").glob("*.json")]
-        leaked = leaked_ids(ids)
-        untouched = not leaked
-        print(f"{'PASS' if untouched else 'FAIL'} all: none of {len(ids)} sandbox task ids appear "
-              f"in the real root's state{f' (leaked: {leaked})' if leaked else ''}")
-        keep = teardown(path)
-        print(f"EVIDENCE={keep}")
-        passed = sum(results.values())
-        print(f"SUMMARY {passed}/{len(results)} flows passed")
-        return 0 if passed == len(results) and untouched else 1
+        return run_all(rest)
     raise SystemExit(f"unknown command {command}; see --help")
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    if sys.argv[1:2] != ["fake-agent"]:
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Interrupted as exc:
+        print(f"INTERRUPTED by signal {exc.args[0]}", file=sys.stderr, flush=True)
+        sys.exit(128 + exc.args[0])

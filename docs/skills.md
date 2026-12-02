@@ -104,6 +104,10 @@ installed for the runtime its workers use.
 
 - Helm does not install, enable, scaffold, or write skills. It reads them.
 - Helm ships no skill of its own for managed projects to inherit.
+  The repository's own `.claude/skills/` holds skills for developing Helm
+  itself (`verify-helm`). Discovery reads only the selected project, and a
+  Helm root is never a project, so those never reach a worker; the test that
+  guards this names each one.
 - No skill content is copied into Helm's tracked files or its state; a
   project's skills stay in the project.
 - Skills do not participate in the learning-proposal flow. That promotes

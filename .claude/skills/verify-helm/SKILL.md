@@ -20,9 +20,14 @@ Read this before anything else. The real root's `state/` holds live tasks.
 - Never point Helm at the checkout you are in or at the main checkout it is a
   worktree of. The helper refuses any directory without its
   `.helm-verify-sandbox` marker, and any sandbox whose root overlaps either
-  checkout (`REFUSED: ...`, exit 1).
+  checkout (`REFUSED: ...`, exit 1). The marker names its own sandbox path
+  and `root/` may not be a symlink, so a copied or forged marker is refused.
+- `new` refuses a parent directory (or `$TMPDIR`) inside either checkout,
+  after resolving symlinks, before it creates anything.
 - Every Helm call goes through `helm_verify.py helm <sandbox> -- ...`, which
-  strips every inherited `HELM_*` and `HERDR_*` variable and sets
+  strips every inherited `HELM_*`, `HERDR_*` and `GIT_*` variable (an
+  inherited `GIT_DIR` or `GIT_WORK_TREE` would aim git at another
+  repository; the helper's own git calls are stripped the same way) and sets
   `HELM_ROOT=<sandbox>/root`, `HELM_STATE_DIR=<sandbox>/root/state`,
   `HERDR_ENV=0` (no real Herdr workspaces), `HELM_HC=0`, `HELM_AGENT=none`
   (no runtime detection) and `HELM_NO_COLOR=1`. A plain `python3 -m helm` in
@@ -48,7 +53,9 @@ python3.11 tools/verify/helm_verify.py new      # prints SANDBOX=<dir>
 
 Ready means the line `SANDBOX=<dir>` printed and exit 0. The sandbox holds
 `root/` (made by `helm init`), `root/projects/demo` (a committed git repo on
-`main`), `root/agents.json` (the two fake reviewer profiles) and `evidence/`.
+`main`, registered with `helm project add`), `root/agents.json` (the two
+fake reviewer profiles) and `evidence/`. Every flow runs alone against a
+fresh sandbox.
 Shell state does not persist between agent tool calls, so repeat the literal
 sandbox path in each command.
 
@@ -133,8 +140,16 @@ python3.11 tools/verify/helm_verify.py teardown <dir> [<evidence-dir>]
 Terminates only this sandbox's processes (Helm runners whose argv names the
 sandbox root, and fake agents whose argv names it), copies `evidence/` and the
 final `state.json` to `<evidence-dir>` (default `$TMPDIR/<sandbox-name>-evidence`),
-then removes the sandbox. It prints `EVIDENCE=<dir>`; that directory survives.
-`all` runs teardown itself. Run teardown after every failed run too.
+then removes the sandbox. It prints `EVIDENCE=<dir>`; that directory survives
+and carries a `.helm-verify-evidence` marker. An `<evidence-dir>` must be new,
+empty, or one an earlier teardown wrote; anything else, a path inside the
+sandbox, or one overlapping either checkout is refused before anything is
+killed or removed. Each process is ended with its whole process group, then
+killed if it lingers.
+
+`all` runs teardown itself, also when it fails or gets SIGINT or SIGTERM: it
+prints `SANDBOX=<dir>` (flushed) before any work, tears down in a `finally`,
+and exits 130 or 143 on a signal. Run teardown after any other failed run.
 
 ## Known Helm behaviour this skill works around
 
