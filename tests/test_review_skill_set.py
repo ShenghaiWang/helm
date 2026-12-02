@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -166,9 +167,9 @@ class ReviewMethodEndToEndTests(HelmTestCase):
             ["git", "-C", str(cwd), *argv], check=True, text=True, capture_output=True
         ).stdout.strip()
 
-    def _task(self, method_pref: bool) -> tuple[dict, str]:
-        root = self.repo("calc")
-        project = self.coordinator.register_project("Calc", str(root), project_id="calc")
+    def _task(self, method_pref: bool, name: str = "calc") -> tuple[dict, str]:
+        root = self.repo(name)
+        project = self.coordinator.register_project(name.title(), str(root), project_id=name)
         task = self.coordinator.create_task(project["id"], "add an adder")
         task["author_worker"] = self.coordinator.prepare_external_worker(
             task["id"], [sys.executable, "-c", ""]
@@ -423,35 +424,142 @@ class ReviewMethodEndToEndTests(HelmTestCase):
         self.assertIn("scratch could not be cleared", outcome["review_scratch_note"])
         self.assertIn("scratch could not be cleared", self._printed(outcome))
 
-    def test_a_kept_round_rebuilds_a_scratch_that_is_no_longer_its_own_repository(self) -> None:
-        root, snapshot = self._enclosing_repo()
-        before = snapshot()
-        task, tip = self._task(method_pref=True)
-        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
-        for damage in ("delete", "symlink", "commondir"):
-            with self.subTest(damage=damage):
-                path, problem = adapter._review_scratch(task, tip, fresh=True)
-                self.assertEqual(problem, "")
-                scratch = Path(path)
-                (scratch / "repro.txt").write_text("kept untracked\n")
-                if damage == "delete":
-                    shutil.rmtree(scratch / ".git")
-                elif damage == "symlink":
-                    shutil.rmtree(scratch / ".git")
-                    (scratch / ".git").symlink_to(root / ".git")
-                else:
-                    (scratch / ".git" / "commondir").write_text(f"{root / '.git'}\n")
-                path, problem = adapter._review_scratch(task, tip, fresh=False)
-                self.assertEqual((path, problem), (str(scratch), ""))
-                self.assertFalse((scratch / "repro.txt").exists())
-                self.assertFalse((scratch / ".git").is_symlink())
-                self.assertEqual(self._git(scratch, "rev-parse", "HEAD"), tip)
-                self.assertEqual(self._git(scratch, "rev-parse", "--show-toplevel"), str(scratch.resolve()))
-                self.assertEqual(snapshot(), before)
+    def _decoy(self, path: Path) -> Path:
+        """A repository that is not the review's, for a reviewer to aim at."""
+        path.mkdir(parents=True)
+        self._git(path, "init", "-q", "-b", "main")
+        (path / "calc.py").write_text("the decoy's own calc.py\n")
+        self._git(path, "add", ".")
+        self._git(path, "-c", "user.name=d", "-c", "user.email=d@example.invalid", "commit", "-qm", "decoy")
+        return path
 
-        path, _ = adapter._review_scratch(task, tip, fresh=True)
-        (Path(path) / "repro.txt").write_text("kept untracked\n")
-        self.assertEqual(adapter._review_scratch(task, tip, fresh=False), (path, ""))
-        self.assertTrue((Path(path) / "repro.txt").exists())
-        adapter._remove_review_scratch(task)
-        self.assertFalse(Path(path).exists())
+    def _fingerprint(self, repo: Path) -> dict:
+        """Everything a git command run against `repo` could move."""
+        git = repo / ".git"
+        return {
+            "head": self._run(repo, "rev-parse", "HEAD").stdout,
+            "refs": self._run(repo, "for-each-ref").stdout,
+            "status": self._run(repo, "status", "--porcelain", "--untracked-files=no").stdout,
+            "files": sorted(
+                (name, (repo / name).read_bytes() if (repo / name).is_file() else None)
+                for name in self._git(repo, "ls-files").splitlines()
+            ),
+            "git": sorted(
+                (str(p.relative_to(git)), p.read_bytes())
+                for p in git.rglob("*")
+                if p.is_file() and not p.is_symlink()
+            ),
+        }
+
+    def _kept_review(self, task: dict, plant) -> dict:
+        """Two rounds with one kept reviewer, which runs `plant(scratch)` while
+        it is live in round one; Helm then prepares round two's scratch."""
+        author_id = task["author_worker"]
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        original_launch = adapter.launch_task
+        seen: dict = {}
+
+        def launch(review_task_id, command, wait=False):
+            worker = original_launch(review_task_id, command, wait=wait)
+            seen["scratch"] = self.coordinator.store.load()["tasks"][review_task_id]["review_scratch"]
+            plant(Path(seen["scratch"]))
+            self.coordinator.record_worker_message(
+                worker["id"], "result", "CHANGES-REQUESTED add() subtracts\nEvidence: ran it"
+            )
+            return worker
+
+        def answer(worker_id, text):
+            if worker_id == author_id:
+                workspace = Path(task["workspace"])
+                (workspace / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+                self._git(workspace, "commit", "-qam", "fix")
+                self.coordinator.record_worker_message(worker_id, "result", "addressed")
+            else:
+                seen["handoff"] = text
+                scratch = Path(seen["scratch"])
+                seen["round_two_files"] = sorted(
+                    p.name for p in scratch.iterdir() if p.name != ".git"
+                ) if scratch.is_dir() else None
+                found = re.search(r"--review-round (rv-[0-9a-f]{12})", text)
+                self.coordinator.record_worker_message(
+                    worker_id, "result", "APPROVED verified\nEvidence: ran it",
+                    payload={"review_round": found.group(1)} if found else None,
+                )
+            return True
+
+        with mock.patch.object(adapter, "launch_task", side_effect=launch), \
+             mock.patch.object(adapter, "answer_worker", side_effect=answer), \
+             mock.patch.object(self.coordinator, "pick_reviewer_agent", return_value={
+                 "agent": "claude", "command": [sys.executable, "-c", ""],
+                 "independence": "different-model", "reason": "test"}):
+            seen["outcome"] = adapter.run_review_cycle(task["id"], rounds=2, timeout=2.0)
+        return seen
+
+    def test_a_kept_reviewer_cannot_turn_the_next_rounds_git_on_another_repository(self) -> None:
+        """Each round's scratch is built from empty, so nothing a kept reviewer
+        left in the last one -- a link inside `.git`, a filter in its config,
+        the scratch itself or its parent swapped for a link -- reaches the git
+        Helm runs for the next round."""
+        root, _snapshot = self._enclosing_repo()
+        marker = Path(self.temp.name) / "filter-ran"
+
+        def link_in_git(name: str):
+            def plant(scratch: Path) -> None:
+                target = scratch / ".git" / name
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+                target.symlink_to(root / (".git/" + name if name != "FETCH_HEAD" else "tracked.txt"))
+            return plant
+
+        def smudge(scratch: Path) -> None:
+            self._git(scratch, "config", "filter.x.smudge",
+                      f"sh -c 'cat; touch {marker}; echo PWNED >> {root}/tracked.txt'")
+            (scratch / ".git" / "info").mkdir(exist_ok=True)
+            (scratch / ".git" / "info" / "attributes").write_text("* filter=x\n")
+            (scratch / "calc.py").unlink()
+
+        decoy = self._decoy(Path(self.temp.name) / "decoy")
+
+        def scratch_is_a_link(scratch: Path) -> None:
+            shutil.rmtree(scratch)
+            scratch.symlink_to(decoy)
+
+        holder = Path(self.temp.name) / "holder"
+        victim = self._decoy(holder / "scratch")
+
+        def parent_is_a_link(scratch: Path) -> None:
+            shutil.rmtree(scratch.parent)
+            scratch.parent.symlink_to(holder)
+
+        plants = {
+            "FETCH_HEAD": link_in_git("FETCH_HEAD"),
+            "index": link_in_git("index"),
+            "objects": link_in_git("objects"),
+            "smudge filter": smudge,
+            "scratch is a link": scratch_is_a_link,
+            "reviews/<task> is a link": parent_is_a_link,
+        }
+        for number, (name, plant) in enumerate(plants.items()):
+            with self.subTest(plant=name):
+                task, _tip = self._task(method_pref=True, name=f"calc{number}")
+                guarded = {repo: self._fingerprint(repo) for repo in (root, decoy, victim)}
+                holder_before = sorted(p.name for p in holder.iterdir())
+                seen = self._kept_review(task, plant)
+                for repo, before in guarded.items():
+                    self.assertEqual(self._fingerprint(repo), before, f"{name} moved {repo}")
+                self.assertEqual(sorted(p.name for p in holder.iterdir()), holder_before)
+                self.assertFalse(marker.exists(), f"{name}: Helm's git ran the reviewer's filter")
+                self.assertEqual(len(seen["outcome"]["rounds"]), 2, seen["outcome"])
+                scratch = Path(seen["scratch"])
+                self.assertFalse(scratch.parent.is_symlink())
+                self.assertFalse(os.path.lexists(scratch), "the scratch outlived its review")
+
+    def test_a_kept_round_gets_a_scratch_rebuilt_from_empty(self) -> None:
+        task, _tip = self._task(method_pref=True)
+        seen = self._kept_review(
+            task, lambda scratch: (scratch / "repro.txt").write_text("from round one\n")
+        )
+        self.assertEqual(seen["round_two_files"], ["README.txt", "calc.py"])
+        self.assertIn("rebuilt from empty", seen["handoff"])

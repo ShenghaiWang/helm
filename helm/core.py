@@ -2459,11 +2459,42 @@ class Coordinator(
             for w in self._task_workers(data, other["id"])
         )
         if not reviewers_live:
-            remove_tree(self.review_scratch_path(task["id"]))
+            with contextlib.suppress(HelmError):
+                self.review_directory(task["id"])
+                remove_tree(self.review_scratch_path(task["id"]))
 
     def review_scratch_path(self, task_id: str) -> Path:
         """Where a review of `task_id` keeps the reviewer's scratch repository."""
         return self.store.directory / "reviews" / task_id / "scratch"
+
+    def review_directory(self, task_id: str, create: bool = False) -> Path:
+        """`state/reviews/<task_id>`, only while it and `state/reviews` are real
+        directories; HelmError otherwise.
+
+        A reviewer can write beside its scratch, so either may have been
+        swapped for a link to another repository, and anything Helm then
+        wrote, deleted or ran git in there would land in that one. Nothing
+        here follows a link: a link standing in for `<task_id>` is removed
+        as a link -- it lies inside Helm's own reviews directory -- and this
+        round is refused; a link standing in for `reviews` is only refused.
+        """
+        current = self.store.directory
+        for name in ("reviews", task_id):
+            current = current / name
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    current.mkdir(mode=0o700)
+            try:
+                mode = os.lstat(current).st_mode
+            except OSError as exc:
+                raise HelmError(f"{current}: {exc.strerror or exc}") from exc
+            if stat.S_ISLNK(mode) and name == task_id:
+                with contextlib.suppress(OSError):
+                    current.unlink()
+                raise HelmError(f"{current} was a symlink; removed it without following it")
+            if not stat.S_ISDIR(mode):
+                raise HelmError(f"{current} is not a real directory")
+        return current
 
 
     # ---------- inspection ----------

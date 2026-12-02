@@ -86,10 +86,14 @@ def remove_tree(path: Path) -> str:
                 for child in entries:
                     restore(child.path)
 
-    if not os.path.lexists(path):
-        return ""
     try:
-        if path.is_symlink() or not path.is_dir():
+        top = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"{exc.strerror or exc}: {exc.filename or path}"
+    try:
+        if not stat.S_ISDIR(top):
             path.unlink()
         else:
             restore(str(path))

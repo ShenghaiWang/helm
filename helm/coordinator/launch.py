@@ -67,7 +67,8 @@ def _review_scratch_line(scratch: str | None, problem: str | None = None) -> str
     return (
         f"Helm made a scratch copy of the reviewed commit at {scratch}: a "
         "standalone repository on no branch and with no remote, yours to "
-        "write, and removed when the review ends. Put repros and new tests there and run them there. It "
+        "write, rebuilt from empty each round and removed when the review "
+        "ends. Put repros and new tests there and run them there. It "
         "holds tracked files only, with no installed dependencies, build "
         "outputs or submodules; where a run needs those, run it read-only "
         "against the author's checkout. The author's checkout and branch stay "

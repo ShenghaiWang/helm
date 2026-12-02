@@ -141,9 +141,12 @@ line names the path. It is not a linked worktree: a worktree shares refs and
 config with the author's repository, so `git update-ref` or `git config`
 there would reach the author's branch and hooks. The scratch has no branch,
 no remote and no worktree registration, so nothing the reviewer does there
-leads back and a plain `git push` has nowhere to go. A kept reviewer's next
-round fetches the new commit into the same repository and keeps its untracked
-files. It holds tracked files only, with no installed dependencies, build
+leads back and a plain `git push` has nowhere to go. Helm rebuilds it from
+empty every round, a kept reviewer's next one included, so nothing the
+reviewer left there last round survives: a link planted inside `.git` or a
+filter set in its config would otherwise act on another repository the
+next time Helm ran git in it. Helm also refuses to follow a link standing in
+for the scratch or for `state/reviews/<task>`. It holds tracked files only, with no installed dependencies, build
 outputs or submodules. A run that needs those goes read-only against the
 author's checkout. Helm deletes the scratch when the review loop ends. A
 review killed by a signal never reaches that step, so the next review of the

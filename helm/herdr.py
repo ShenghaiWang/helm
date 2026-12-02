@@ -49,21 +49,21 @@ _EVIDENCE_TASK_STATES = frozenset({"blocked", "failed", "approval-needed"})
 _PANE_ONLY_EVIDENCE_STATES = frozenset({"blocked", "failed"})
 
 
-def _scratch_git(scratch: Path, *args: str, work_tree: bool = True) -> str:
+def _scratch_git(scratch: Path, *args: str) -> None:
     """Run git on a review scratch repository and on nothing else.
 
-    The reviewer owns the scratch and can delete its `.git`; a git that
-    discovered its repository from the working directory would then walk up
-    into whatever repository encloses Helm's state and fetch, check out and
-    commit there. So the repository is named outright, discovery is fenced at
-    the scratch's parent, inherited `GIT_*` relocations are dropped, and the
-    reviewer-writable hooks and fsmonitor are off.
+    The scratch is rebuilt from empty each round, but a reviewer is live
+    beside it and can delete its `.git`; a git that discovered its repository
+    from the working directory would then walk up into whatever repository
+    encloses Helm's state. So the repository is named outright, discovery is
+    fenced at the scratch's parent, inherited `GIT_*` relocations are dropped,
+    and the reviewer-writable hooks and fsmonitor are off.
     """
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_CEILING_DIRECTORIES"] = str(scratch.parent)
-    located = [f"--git-dir={scratch / '.git'}"] + ([f"--work-tree={scratch}"] if work_tree else [])
     proc = subprocess.run(
-        ["git", *located, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+        ["git", f"--git-dir={scratch / '.git'}", f"--work-tree={scratch}",
+         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
         cwd=scratch,
         env=env,
         text=True,
@@ -71,24 +71,6 @@ def _scratch_git(scratch: Path, *args: str, work_tree: bool = True) -> str:
     )
     if proc.returncode != 0:
         raise HelmError(f"git {' '.join(args)} in {scratch}: {proc.stderr.strip()}")
-    return proc.stdout.strip()
-
-
-def _scratch_is_own_repository(scratch: Path) -> bool:
-    """Whether `scratch/.git` is a repository whose work tree and object store
-    are the scratch's own -- not a link, a gitfile, or a `commondir` pointing
-    at somebody else's."""
-    git_dir = scratch / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir():
-        return False
-    try:
-        top = _scratch_git(scratch, "rev-parse", "--show-toplevel", work_tree=False)
-        common = _scratch_git(
-            scratch, "rev-parse", "--path-format=absolute", "--git-common-dir", work_tree=False
-        )
-    except HelmError:
-        return False
-    return canonical(top) == canonical(scratch) and canonical(common) == canonical(git_dir)
 
 
 class HerdrUnavailable(HelmError):
@@ -2260,7 +2242,7 @@ class HerdrAdapter:
                     )
                     if method_applied["applied"]:
                         scratch_made = True
-                        scratch, scratch_note = self._review_scratch(task, review_tip, fresh=True)
+                        scratch, scratch_note = self._review_scratch(task, review_tip)
                         with self.coordinator.store.locked() as scratch_state:
                             reviewer_record = scratch_state["tasks"][review_task["id"]]
                             if scratch:
@@ -2285,7 +2267,7 @@ class HerdrAdapter:
                     # open on the record, so the verdict is attached to it.
                     review_tip, emptiness, review_episode = kept_round
                     scratch, scratch_note = (
-                        self._review_scratch(task, review_tip, fresh=False) if scratch_made else ("", "")
+                        self._review_scratch(task, review_tip) if scratch_made else ("", "")
                     )
                     self.answer_worker(
                         reviewer_worker["id"],
@@ -2294,7 +2276,11 @@ class HerdrAdapter:
                         f"were given has been rewritten for it{emptiness}) and reply again "
                         "with APPROVED or CHANGES-REQUESTED as the first word of a result "
                         "message."
-                        + (f" Your scratch copy at {scratch} now holds that commit." if scratch else "")
+                        + (
+                            f" Your scratch copy at {scratch} was rebuilt from empty at that "
+                            "commit: nothing you left there last round is in it."
+                            if scratch else ""
+                        )
                         + (
                             f" Helm has no scratch copy for this round ({scratch_note}): keep "
                             "repros in your own workspace."
@@ -3461,8 +3447,11 @@ class HerdrAdapter:
         whole = header + body + "\n"
         if room is None or len(whole) <= room:
             return whole
-        target = self.coordinator.store.directory / "reviews" / task_id / file
-        if spill_text(target, body):
+        try:
+            target = self.coordinator.review_directory(task_id, create=True) / file
+        except HelmError:
+            target = None
+        if target is not None and spill_text(target, body):
             pointer = (
                 f"\n[...{name} is longer than this brief can hold; Helm wrote "
                 f"ALL of it to\n  {target}\nREAD THAT FILE before judging the change "
@@ -3565,9 +3554,7 @@ class HerdrAdapter:
             "the review base" if empty else ""
         ), str(opened.get("episode") or "")
 
-    def _review_scratch(
-        self, task: dict[str, Any], review_tip: str, fresh: bool
-    ) -> tuple[str, str]:
+    def _review_scratch(self, task: dict[str, Any], review_tip: str) -> tuple[str, str]:
         """A standalone repository holding `review_tip` the reviewer may write in.
 
         Returns (path, "") or ("", why there is none). A review method that
@@ -3577,20 +3564,23 @@ class HerdrAdapter:
         repository, so `git update-ref` or `git config` there reaches the
         author's branch and hooks. This is its own repository with the
         reviewed commit fetched in: no branch, no remote, nothing that leads
-        back. A kept reviewer's next round (`fresh` false) fetches the new tip
-        into the same repository and keeps its untracked repros -- but only
-        while it is still that repository; anything else is rebuilt from
-        empty. A scratch that cannot be cleared is never reused: the review
-        runs without one and says why.
+        back.
+
+        Built from empty every round, a kept reviewer's next one included.
+        The reviewer could write anywhere in the last one -- a link inside
+        `.git`, a filter in its config, the scratch itself swapped for a
+        link -- and any git Helm then ran there would act on whatever that
+        pointed at. So nothing of it is reused; a scratch or a directory
+        above it that cannot be cleared or is not a real directory is
+        refused, and the review runs without one and says why.
         """
         path = self.coordinator.review_scratch_path(task["id"])
+        cleared = self._remove_review_scratch(task, create=True)
+        if cleared:
+            return "", f"scratch could not be cleared: {cleared}"
         try:
-            if fresh or not _scratch_is_own_repository(path):
-                cleared = self._remove_review_scratch(task)
-                if cleared:
-                    return "", f"scratch could not be cleared: {cleared}"
-                path.mkdir(parents=True)
-                _scratch_git(path, "init", "--quiet")
+            path.mkdir(mode=0o700)
+            _scratch_git(path, "init", "--quiet")
             _scratch_git(path, "fetch", "--quiet", "--no-tags", task["workspace"], review_tip)
             _scratch_git(path, "checkout", "--quiet", "--detach", "--force", "FETCH_HEAD")
         except (HelmError, OSError) as exc:
@@ -3600,8 +3590,16 @@ class HerdrAdapter:
             return "", f"scratch could not be made: {exc}"
         return str(path), ""
 
-    def _remove_review_scratch(self, task: dict[str, Any]) -> str:
-        """Delete this task's scratch; "" once it is gone, else why not."""
+    def _remove_review_scratch(self, task: dict[str, Any], create: bool = False) -> str:
+        """Delete this task's scratch; "" once it is gone, else why not.
+
+        Only below a real `state/reviews/<task>`: through a link there, the
+        removal would land in whatever it points at.
+        """
+        try:
+            self.coordinator.review_directory(task["id"], create=create)
+        except HelmError as exc:
+            return str(exc)
         return remove_tree(self.coordinator.review_scratch_path(task["id"]))
 
     def _precomputed_diff(
@@ -3638,11 +3636,13 @@ class HerdrAdapter:
         # The pinned commit when the round has one, so the file is the diff of
         # exactly what the verdict will be recorded against.
         head = review_tip or branch
-        directory = self.coordinator.store.directory / "reviews" / task["id"]
+        try:
+            directory = self.coordinator.review_directory(task["id"], create=True)
+        except HelmError:
+            return "", ""
         target = directory / "diff.patch"
         stat_target = directory / "diff.stat"
         try:
-            directory.mkdir(parents=True, exist_ok=True)
             # Checked, so a git failure is told apart from an empty diff: the
             # first leaves nothing to hand over, the second is a real answer.
             patch = _git(Path(workspace), "diff", f"{review_base}...{head}")
