@@ -31,6 +31,7 @@ from ..values import (
     FOREMAN_DOMAIN,
     GATE_TYPES,
     NO_SKILL_SET,
+    REVIEW_SKILL_SETS,
     RUNTIME_DEFAULT_MODEL,
     SKILL_SETS,
     PORTABLE_SKILL_ROOT,
@@ -409,15 +410,36 @@ class SkillsMixin:
             )
         return name
 
-    def _working_method(self, skill_set: str | None, runtime: str) -> dict[str, Any]:
+    def review_skill_set(self, explicit: str | None) -> str | None:
+        """The set a review works by: `--skill-set`, else `review.skill_set`."""
+        name = self._validated_skill_set(
+            explicit if explicit is not None else self.preferences().review_skill_set
+        )
+        if name and name != NO_SKILL_SET and name not in REVIEW_SKILL_SETS:
+            raise HelmError(
+                f"skill set {name!r} has no review method; one that has: "
+                + ", ".join(REVIEW_SKILL_SETS)
+            )
+        return name
+
+    def _working_method(
+        self, skill_set: str | None, runtime: str, *, review: bool = False
+    ) -> dict[str, Any]:
         """Whether a task's skill set reaches this runtime, and why not.
 
         The sets are plugins of one agent CLI. On any other runtime the
         method line would name skills the worker cannot load, so it is
         omitted and the omission is recorded rather than passed off as applied.
+        A reviewer gets the set's review method, which not every set has.
         """
         if not skill_set or skill_set == NO_SKILL_SET:
             return {"id": skill_set, "applied": False, "note": "no skill set chosen"}
+        if review and skill_set in SKILL_SETS and not SKILL_SETS[skill_set].review:
+            return {
+                "id": skill_set,
+                "applied": False,
+                "note": f"skill set {skill_set} has no review method; omitted",
+            }
         if skill_set not in SKILL_SETS or skill_set not in self.preferences().skill_sets:
             return {
                 "id": skill_set,
@@ -434,7 +456,8 @@ class SkillsMixin:
                     f"{runtime or 'unknown'} (needs {', '.join(sorted(supported))}); omitted"
                 ),
             }
-        return {"id": skill_set, "applied": True, "note": f"working method: {skill_set}"}
+        kind = "review method" if review else "working method"
+        return {"id": skill_set, "applied": True, "note": f"{kind}: {skill_set}"}
 
     #: Moved to `helm.discovery`; aliased so every existing call site is unchanged.
     _discovery_settings = staticmethod(_discovery_settings)

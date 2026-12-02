@@ -152,6 +152,7 @@ class ArchiveMixin:
             for task_id, record in records.items():
                 record["reviewer_task_ids"] = reviewers.get(task_id, [])
                 archive.write_task(self.store.directory, record)
+                shutil.rmtree(self.review_scratch_path(task_id), ignore_errors=True)
             return {"archived": eligible, "eligible": eligible, "refused": refused, "dry_run": False}
 
     def archived_task(self, task_id: str) -> dict[str, Any] | None:

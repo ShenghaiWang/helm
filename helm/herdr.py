@@ -1977,6 +1977,7 @@ class HerdrAdapter:
         reviewer_effort: str | None = None,
         rounds: int | None = None,
         timeout: float = 1800.0,
+        skill_set: str | None = None,
     ) -> dict[str, Any]:
         """Run author and reviewer against each other until both are satisfied.
 
@@ -2020,6 +2021,9 @@ class HerdrAdapter:
         # review measures against the same tree -- and so an empty target is
         # refused before an agent is spent on it rather than after.
         review_base = self._review_target(project, task)
+        # How the reviewer works: `--skill-set`, else the root's
+        # `review.skill_set`. Refused here, before any reviewer is spent.
+        review_method = self.coordinator.review_skill_set(skill_set)
         cleared = self._clear_stale_reviewers_for(task_id)
         if cleared:
             data = self.coordinator.store.load()
@@ -2054,324 +2058,352 @@ class HerdrAdapter:
         review_retried = False
         rounds_budget = max(1, rounds)
         round_number = 0
-        while round_number < rounds_budget:
-            round_number += 1
-            before = self._message_count()
-            reviewer_is_running = False
-            if reviewer_worker is not None:
-                current = self.coordinator.store.load().get("workers", {}).get(reviewer_worker["id"])
-                reviewer_is_running = bool(current and current.get("status") == "running")
-            kept_round: tuple[str, str, str] | None = None
-            if reviewer_worker is not None and reviewer_is_running:
-                kept_round = self._prepare_kept_review_round(
-                    task, review_base, review_task["id"]
-                )
-                if kept_round is None:
-                    # The kept reviewer cannot be handed this round: its diff
-                    # could not be rewritten, or its round could not be opened.
-                    # Telling it to re-read a file that still holds the last
-                    # round would have it judge those bytes as this commit, so
-                    # it is stood down and a fresh reviewer gets a fresh brief.
-                    with contextlib.suppress(HelmError, OSError):
-                        self.coordinator.stop_worker(
-                            reviewer_worker["id"],
-                            reason="the next review round could not be prepared for it",
-                        )
-                    with contextlib.suppress(HelmError, OSError):
-                        self.coordinator.record_task_progress_summary(
-                            task_id,
-                            f"review round {round_number}: the kept reviewer could not be "
-                            "handed this round's diff; starting a fresh reviewer",
-                            source="Review loop",
-                        )
-                    reviewer_worker = None
-                    reviewer_is_running = False
-            # Taken before the reviewer is asked anything, so recovery reads
-            # only what this round produced.
-            mark = 0 if reviewer_worker is None else self._output_mark(reviewer_worker["id"])
-            if reviewer_worker is None or not reviewer_is_running:
-                # Read at brief time rather than from the snapshot above: the
-                # author may have reported an artifact since this loop started,
-                # and a later round is exactly when that has happened.
-                review_data = self.coordinator.store.load()
-                artifact_handoff = self._artifact_handoff(review_data, task_id)
-                # The exact commit this round reviews, taken once, here, before
-                # the reviewer is asked anything. The diff is built against
-                # it, the reviewer task records it, and the verdict is
-                # attached to it -- never to whatever the branch points at
-                # when the verdict lands, which is a commit the author may
-                # have added after the reviewer stopped reading.
-                review_tip = self._review_round_tip(task, review_base)
-                # Below the pin, so the freshness verdict compares the author's
-                # evidence with the very commit this round reviews -- not with
-                # whatever the checkout happens to point at.
-                full_suite_evidence = self._full_suite_evidence(
-                    review_data, task_id, review_tip
-                )
-                diff_handoff, _diff_path = self._precomputed_diff(
-                    task, review_base, review_tip
-                )
-                shape_handoff = self._shape_handoff(task, review_base, review_tip)
-                # Issued here so this round's own brief can name it; the
-                # reviewer task records it as round one's episode.
-                review_episode = self.coordinator.new_review_episode()
-                instructions = self._review_instructions(
-                    task, review_base, review_tip, review_episode
-                )
-                # The contract gets whatever the instructions and the diff
-                # pointer leave: whole when it fits, otherwise an excerpt and
-                # the path of a file holding all of it. It is never allowed to
-                # push the instructions past the limit, where `create_task`
-                # would cut them.
-                contract_handoff = self._contract_handoff(
-                    review_data, task_id,
-                    room=SAFE_TEXT_LIMIT - len(instructions) - self.REVIEW_POINTER_RESERVE,
-                )
-                # Terminal protocol results settle workers even when their
-                # interactive pane remains open. Do not reopen a completed
-                # worker for another review round; launch a fresh reviewer task.
-                review_task = self.coordinator.create_task(
-                    project["id"],
-                    # Only the facts of this review and the one contract Helm
-                    # itself parses. How to review -- what to read first, what
-                    # to check, what a finding is worth -- is the `code-review`
-                    # domain's, attached below and composed into this task's
-                    # context. Restating it here would be a second copy free to
-                    # drift from the one that is versioned and reviewable.
-                    #
-                    # Fitted to the brief limit here rather than cut at it by
-                    # `create_task`: that cut fell wherever the characters ran
-                    # out, which was the evidence and the artifacts behind a
-                    # long diff summary. The confirmed contract and the
-                    # instructions are kept whole; the sections after them
-                    # give way from the last one back.
-                    self._fit_review_brief(
-                        contract_handoff + instructions,
-                        [
-                            # The pointer that keeps the reviewer off `git
-                            # diff`, so it is the last to give way.
-                            diff_handoff,
-                            shape_handoff,
-                            # Helm's own, so it precedes the author's text.
-                            full_suite_evidence,
-                            # Last on purpose: the author's own text, which
-                            # must never sit in front of an instruction to its
-                            # reviewer, and the first to give way.
-                            artifact_handoff,
-                        ],
-                    ),
-                    domain="code-review",
-                    agent=choice["agent"],
-                    # The reviewer's own model, not the project's. A project
-                    # pin describes what its AUTHORS run; inherited by the
-                    # reviewer it makes every review the author's own model,
-                    # which is what independence forbids -- and where the pin
-                    # is a restricted family, it deadlocks the review outright.
-                    model=reviewer_model,
-                    # And its own effort. A reviewer used to be created with an
-                    # agent and a model and NO effort, so it ran at whatever the
-                    # runtime defaulted to -- `low`, on an install where that is
-                    # the default. The reviewer does the hardest reasoning in
-                    # the round: it is asked to construct the attack the author
-                    # did not think of. Giving it the least effort of anyone is
-                    # exactly backwards, and it showed -- a reviewer on `low`
-                    # found a real hole and then truncated its own report
-                    # mid-sentence, so the finding had to be recovered by hand.
-                    effort=reviewer_effort,
-                    # What this reviewer reviews, so a second driver can see it
-                    # exists before starting another.
-                    reviews=task_id,
-                    review_tip=review_tip,
-                    review_episode=review_episode,
-                    # A reviewer reads a diff; it never writes one. It needs the
-                    # branch and the base commit, both of which are in the brief
-                    # above, not a checkout of its own -- and a checkout of its
-                    # own is what it had: thirty-five review tasks on one
-                    # project, thirty-five clones with submodules, every review
-                    # branch deleted as empty when the tasks were cleaned up.
-                    role="reviewer",
-                    # The reviewer serves the same ticket as the change it
-                    # reviews, and the ticket is what a human scans the tab
-                    # list for.
-                    ticket=task.get("ticket"),
-                )
-                try:
-                    reviewer_worker = self.launch_task(
-                        review_task["id"], choice["command"], wait=False
+        # A scratch checkout of the reviewed commit, made only for a reviewer
+        # whose review method runs repros; removed however the loop ends.
+        scratch_made = False
+        method_applied: dict[str, Any] | None = None
+        try:
+            while round_number < rounds_budget:
+                round_number += 1
+                before = self._message_count()
+                reviewer_is_running = False
+                if reviewer_worker is not None:
+                    current = self.coordinator.store.load().get("workers", {}).get(reviewer_worker["id"])
+                    reviewer_is_running = bool(current and current.get("status") == "running")
+                kept_round: tuple[str, str, str] | None = None
+                if reviewer_worker is not None and reviewer_is_running:
+                    kept_round = self._prepare_kept_review_round(
+                        task, review_base, review_task["id"]
                     )
-                except Exception:
-                    # Left `created`, it would count as a reviewer mid-start
-                    # and refuse every later review of this task.
-                    with self.coordinator.store.locked() as failed_state:
-                        failed = failed_state["tasks"].get(review_task["id"])
-                        if failed is not None and failed.get("status") in {"created", "allocated"}:
-                            failed["status"] = "failed"
-                    raise
-            else:
-                # Prepared above: the commit is pinned, the diff file the
-                # reviewer was told to read holds exactly it, and the round is
-                # open on the record, so the verdict is attached to it.
-                review_tip, emptiness, review_episode = kept_round
-                self.answer_worker(
-                    reviewer_worker["id"],
-                    f"The author has pushed changes for round {round_number}. Re-read the "
-                    f"diff on {task['branch']} at commit {review_tip} (the diff file you "
-                    f"were given has been rewritten for it{emptiness}) and reply again "
-                    "with APPROVED or CHANGES-REQUESTED as the first word of a result "
-                    "message." + self._review_episode_line(review_episode),
-                )
-            outcome = self._await_terminal(
-                reviewer_worker["id"],
-                after=before,
-                timeout=timeout,
-                output_mark=mark,
-                # The reviewer's own brief, so an echo of it in the pane is
-                # never recovered as the answer to it.
-                brief=review_task["brief"],
-                watch_session=True,
-            )
-            source = "protocol"
-            if outcome is not None and outcome.get("recovered"):
-                source = "output"
-                # Put it back on the record the push failed to reach, so the
-                # task settles and every other reader -- board, status, the
-                # project's own log -- sees the review that happened.
-                with contextlib.suppress(HelmError, OSError):
-                    self.coordinator.record_worker_message(
+                    if kept_round is None:
+                        # The kept reviewer cannot be handed this round: its diff
+                        # could not be rewritten, or its round could not be opened.
+                        # Telling it to re-read a file that still holds the last
+                        # round would have it judge those bytes as this commit, so
+                        # it is stood down and a fresh reviewer gets a fresh brief.
+                        with contextlib.suppress(HelmError, OSError):
+                            self.coordinator.stop_worker(
+                                reviewer_worker["id"],
+                                reason="the next review round could not be prepared for it",
+                            )
+                        with contextlib.suppress(HelmError, OSError):
+                            self.coordinator.record_task_progress_summary(
+                                task_id,
+                                f"review round {round_number}: the kept reviewer could not be "
+                                "handed this round's diff; starting a fresh reviewer",
+                                source="Review loop",
+                            )
+                        reviewer_worker = None
+                        reviewer_is_running = False
+                # Taken before the reviewer is asked anything, so recovery reads
+                # only what this round produced.
+                mark = 0 if reviewer_worker is None else self._output_mark(reviewer_worker["id"])
+                if reviewer_worker is None or not reviewer_is_running:
+                    # Read at brief time rather than from the snapshot above: the
+                    # author may have reported an artifact since this loop started,
+                    # and a later round is exactly when that has happened.
+                    review_data = self.coordinator.store.load()
+                    artifact_handoff = self._artifact_handoff(review_data, task_id)
+                    # The exact commit this round reviews, taken once, here, before
+                    # the reviewer is asked anything. The diff is built against
+                    # it, the reviewer task records it, and the verdict is
+                    # attached to it -- never to whatever the branch points at
+                    # when the verdict lands, which is a commit the author may
+                    # have added after the reviewer stopped reading.
+                    review_tip = self._review_round_tip(task, review_base)
+                    # Below the pin, so the freshness verdict compares the author's
+                    # evidence with the very commit this round reviews -- not with
+                    # whatever the checkout happens to point at.
+                    full_suite_evidence = self._full_suite_evidence(
+                        review_data, task_id, review_tip
+                    )
+                    diff_handoff, _diff_path = self._precomputed_diff(
+                        task, review_base, review_tip
+                    )
+                    shape_handoff = self._shape_handoff(task, review_base, review_tip)
+                    # Issued here so this round's own brief can name it; the
+                    # reviewer task records it as round one's episode.
+                    review_episode = self.coordinator.new_review_episode()
+                    instructions = self._review_instructions(
+                        task, review_base, review_tip, review_episode
+                    )
+                    # The contract gets whatever the instructions and the diff
+                    # pointer leave: whole when it fits, otherwise an excerpt and
+                    # the path of a file holding all of it. It is never allowed to
+                    # push the instructions past the limit, where `create_task`
+                    # would cut them.
+                    contract_handoff = self._contract_handoff(
+                        review_data, task_id,
+                        room=SAFE_TEXT_LIMIT - len(instructions) - self.REVIEW_POINTER_RESERVE,
+                    )
+                    # Terminal protocol results settle workers even when their
+                    # interactive pane remains open. Do not reopen a completed
+                    # worker for another review round; launch a fresh reviewer task.
+                    review_task = self.coordinator.create_task(
+                        project["id"],
+                        # Only the facts of this review and the one contract Helm
+                        # itself parses. How to review -- what to read first, what
+                        # to check, what a finding is worth -- is the `code-review`
+                        # domain's, attached below and composed into this task's
+                        # context. Restating it here would be a second copy free to
+                        # drift from the one that is versioned and reviewable.
+                        #
+                        # Fitted to the brief limit here rather than cut at it by
+                        # `create_task`: that cut fell wherever the characters ran
+                        # out, which was the evidence and the artifacts behind a
+                        # long diff summary. The confirmed contract and the
+                        # instructions are kept whole; the sections after them
+                        # give way from the last one back.
+                        self._fit_review_brief(
+                            contract_handoff + instructions,
+                            [
+                                # The pointer that keeps the reviewer off `git
+                                # diff`, so it is the last to give way.
+                                diff_handoff,
+                                shape_handoff,
+                                # Helm's own, so it precedes the author's text.
+                                full_suite_evidence,
+                                # Last on purpose: the author's own text, which
+                                # must never sit in front of an instruction to its
+                                # reviewer, and the first to give way.
+                                artifact_handoff,
+                            ],
+                        ),
+                        domain="code-review",
+                        agent=choice["agent"],
+                        # The reviewer's own model, not the project's. A project
+                        # pin describes what its AUTHORS run; inherited by the
+                        # reviewer it makes every review the author's own model,
+                        # which is what independence forbids -- and where the pin
+                        # is a restricted family, it deadlocks the review outright.
+                        model=reviewer_model,
+                        # And its own effort. A reviewer used to be created with an
+                        # agent and a model and NO effort, so it ran at whatever the
+                        # runtime defaulted to -- `low`, on an install where that is
+                        # the default. The reviewer does the hardest reasoning in
+                        # the round: it is asked to construct the attack the author
+                        # did not think of. Giving it the least effort of anyone is
+                        # exactly backwards, and it showed -- a reviewer on `low`
+                        # found a real hole and then truncated its own report
+                        # mid-sentence, so the finding had to be recovered by hand.
+                        effort=reviewer_effort,
+                        # What this reviewer reviews, so a second driver can see it
+                        # exists before starting another.
+                        reviews=task_id,
+                        review_tip=review_tip,
+                        review_episode=review_episode,
+                        skill_set=review_method,
+                        # A reviewer reads a diff; it never writes one. It needs the
+                        # branch and the base commit, both of which are in the brief
+                        # above, not a checkout of its own -- and a checkout of its
+                        # own is what it had: thirty-five review tasks on one
+                        # project, thirty-five clones with submodules, every review
+                        # branch deleted as empty when the tasks were cleaned up.
+                        role="reviewer",
+                        # The reviewer serves the same ticket as the change it
+                        # reviews, and the ticket is what a human scans the tab
+                        # list for.
+                        ticket=task.get("ticket"),
+                    )
+                    # The runtime the context will judge by: a configured
+                    # profile's declared runtime, not its id.
+                    reviewer_profile = self.coordinator._profile_for_agent_id(
+                        self.coordinator._load_agent_profiles(), choice["agent"], interactive=True
+                    )
+                    method_applied = self.coordinator._working_method(
+                        review_method,
+                        reviewer_profile.get("runtime") or reviewer_profile["id"],
+                        review=True,
+                    )
+                    if method_applied["applied"]:
+                        scratch_made = True
+                        scratch = self._review_scratch(task, review_tip, fresh=True)
+                        if scratch:
+                            with self.coordinator.store.locked() as scratch_state:
+                                scratch_state["tasks"][review_task["id"]]["review_scratch"] = scratch
+                    try:
+                        reviewer_worker = self.launch_task(
+                            review_task["id"], choice["command"], wait=False
+                        )
+                    except Exception:
+                        # Left `created`, it would count as a reviewer mid-start
+                        # and refuse every later review of this task.
+                        with self.coordinator.store.locked() as failed_state:
+                            failed = failed_state["tasks"].get(review_task["id"])
+                            if failed is not None and failed.get("status") in {"created", "allocated"}:
+                                failed["status"] = "failed"
+                        raise
+                else:
+                    # Prepared above: the commit is pinned, the diff file the
+                    # reviewer was told to read holds exactly it, and the round is
+                    # open on the record, so the verdict is attached to it.
+                    review_tip, emptiness, review_episode = kept_round
+                    scratch = self._review_scratch(task, review_tip, fresh=False) if scratch_made else ""
+                    self.answer_worker(
                         reviewer_worker["id"],
-                        "result",
-                        outcome["text"],
-                        # Bound to the round whose handoff this loop just
-                        # delivered and read the pane after -- never left to
-                        # whichever round is current when it is recorded.
-                        payload={
-                            "recovered_from": "worker-output",
-                            "review_episode": review_episode,
-                        },
+                        f"The author has pushed changes for round {round_number}. Re-read the "
+                        f"diff on {task['branch']} at commit {review_tip} (the diff file you "
+                        f"were given has been rewritten for it{emptiness}) and reply again "
+                        "with APPROVED or CHANGES-REQUESTED as the first word of a result "
+                        "message."
+                        + (f" Your scratch copy at {scratch} now holds that commit." if scratch else "")
+                        + self._review_episode_line(review_episode),
                     )
-            if outcome is None:
-                history.append({"round": round_number, "verdict": "timeout"})
-                verdict = "timeout"
-                with contextlib.suppress(HelmError, OSError):
-                    self.coordinator.record_task_progress_summary(
-                        task_id,
-                        f"review round {round_number}: timeout waiting for reviewer",
-                        source="Review loop",
-                    )
-                break
-            text = str(outcome.get("text", ""))
-            round_verdict = self._verdict_for_outcome(outcome)
-            history.append({
-                "round": round_number,
-                "verdict": round_verdict,
-                "source": source,
-                "text": text,
-            })
-            summary = _safe_text(text).replace("\n", " ").strip()[:500]
-            with contextlib.suppress(HelmError, OSError):
-                self.coordinator.record_task_progress_summary(
-                    task_id,
-                    f"review round {round_number}: {round_verdict}"
-                    + (f" -- {summary}" if summary else ""),
-                    source="Review loop",
+                outcome = self._await_terminal(
+                    reviewer_worker["id"],
+                    after=before,
+                    timeout=timeout,
+                    output_mark=mark,
+                    # The reviewer's own brief, so an echo of it in the pane is
+                    # never recovered as the answer to it.
+                    brief=review_task["brief"],
+                    watch_session=True,
                 )
-            if round_verdict == "review-unavailable":
-                # Not a verdict. The reviewer died before judging anything --
-                # SIGKILL from the OOM killer is the observed case -- so the
-                # change is unreviewed and the loop has spent a round saying
-                # nothing about it. One retry, on a different runtime, because
-                # one runtime being killed says nothing about another; then
-                # stop, so a machine that is out of memory cannot be made to
-                # buy reviewer after reviewer. Never applied to a real
-                # CHANGES-REQUESTED: that is a judgement and stands.
-                if not review_retried:
-                    review_retried = True
-                    rounds_budget += 1
-                    previous = (reviewer_worker or {}).get("agent_id")
-                    # An EXPLICIT reviewer is the caller's decision, and the
-                    # retry must not quietly overrule it. Substituting one is
-                    # how a named runtime became a different one nobody asked
-                    # for -- and because the substitution also drops the root's
-                    # review.agent preference, the fallback landed somewhere
-                    # neither the caller nor the root had chosen. So: keep an
-                    # explicit choice and retry it once, on the chance the
-                    # death was transient; if it dies again the loop reports
-                    # review-unavailable, which is a fact the human can act on
-                    # rather than a silent swap they cannot see.
+                source = "protocol"
+                if outcome is not None and outcome.get("recovered"):
+                    source = "output"
+                    # Put it back on the record the push failed to reach, so the
+                    # task settles and every other reader -- board, status, the
+                    # project's own log -- sees the review that happened.
+                    with contextlib.suppress(HelmError, OSError):
+                        self.coordinator.record_worker_message(
+                            reviewer_worker["id"],
+                            "result",
+                            outcome["text"],
+                            # Bound to the round whose handoff this loop just
+                            # delivered and read the pane after -- never left to
+                            # whichever round is current when it is recorded.
+                            payload={
+                                "recovered_from": "worker-output",
+                                "review_episode": review_episode,
+                            },
+                        )
+                if outcome is None:
+                    history.append({"round": round_number, "verdict": "timeout"})
+                    verdict = "timeout"
                     with contextlib.suppress(HelmError, OSError):
                         self.coordinator.record_task_progress_summary(
                             task_id,
-                            f"review round {round_number} died on infrastructure "
-                            f"({previous or 'reviewer'} did not survive to judge "
-                            "anything); retrying once on "
-                            + (
-                                f"the requested runtime ({reviewer_agent})"
-                                if reviewer_agent
-                                else "a different runtime"
-                            ),
+                            f"review round {round_number}: timeout waiting for reviewer",
                             source="Review loop",
                         )
-                    with contextlib.suppress(HelmError, OSError):
-                        self.coordinator.stop_worker(reviewer_worker["id"])
-                    with contextlib.suppress(HelmError):
-                        choice = self.coordinator.pick_reviewer_agent(
-                            author.get("agent_id"),
-                            explicit=reviewer_agent,
-                            model=reviewer_model,
-                            exclude=(
-                                None
-                                if reviewer_agent
-                                else ([previous] if previous else None)
-                            ),
-                        )
-                    reviewer_worker = None
-                    continue
-                verdict = "review-unavailable"
-                break
-            approved = round_verdict == "approved"
-            if approved:
-                verdict = "approved"
-                break
-            # Against the budget, not the original count: a retry consumed a
-            # `round_number` without consuming a review, so comparing to
-            # `rounds` would declare the loop out of rounds one round early and
-            # call a live disagreement unresolved.
-            if round_number >= rounds_budget:
-                # Bounded on purpose: agreement reached because one side gave
-                # up is not agreement, so the objection stands and a human
-                # decides.
-                verdict = "unresolved"
-                break
-            author_before = self._message_count()
-            self.answer_worker(
-                author["id"],
-                "Review findings from an independent reviewer. Address them on your task "
-                f"branch and commit, then report a result. Findings: {text}",
-            )
-            with contextlib.suppress(HelmError, OSError):
-                self.coordinator.record_task_progress_summary(
-                    task_id,
-                    f"author sent back after review round {round_number} to address reviewer findings",
-                    source="Review loop",
+                    break
+                text = str(outcome.get("text", ""))
+                round_verdict = self._verdict_for_outcome(outcome)
+                history.append({
+                    "round": round_number,
+                    "verdict": round_verdict,
+                    "source": source,
+                    "text": text,
+                })
+                summary = _safe_text(text).replace("\n", " ").strip()[:500]
+                with contextlib.suppress(HelmError, OSError):
+                    self.coordinator.record_task_progress_summary(
+                        task_id,
+                        f"review round {round_number}: {round_verdict}"
+                        + (f" -- {summary}" if summary else ""),
+                        source="Review loop",
+                    )
+                if round_verdict == "review-unavailable":
+                    # Not a verdict. The reviewer died before judging anything --
+                    # SIGKILL from the OOM killer is the observed case -- so the
+                    # change is unreviewed and the loop has spent a round saying
+                    # nothing about it. One retry, on a different runtime, because
+                    # one runtime being killed says nothing about another; then
+                    # stop, so a machine that is out of memory cannot be made to
+                    # buy reviewer after reviewer. Never applied to a real
+                    # CHANGES-REQUESTED: that is a judgement and stands.
+                    if not review_retried:
+                        review_retried = True
+                        rounds_budget += 1
+                        previous = (reviewer_worker or {}).get("agent_id")
+                        # An EXPLICIT reviewer is the caller's decision, and the
+                        # retry must not quietly overrule it. Substituting one is
+                        # how a named runtime became a different one nobody asked
+                        # for -- and because the substitution also drops the root's
+                        # review.agent preference, the fallback landed somewhere
+                        # neither the caller nor the root had chosen. So: keep an
+                        # explicit choice and retry it once, on the chance the
+                        # death was transient; if it dies again the loop reports
+                        # review-unavailable, which is a fact the human can act on
+                        # rather than a silent swap they cannot see.
+                        with contextlib.suppress(HelmError, OSError):
+                            self.coordinator.record_task_progress_summary(
+                                task_id,
+                                f"review round {round_number} died on infrastructure "
+                                f"({previous or 'reviewer'} did not survive to judge "
+                                "anything); retrying once on "
+                                + (
+                                    f"the requested runtime ({reviewer_agent})"
+                                    if reviewer_agent
+                                    else "a different runtime"
+                                ),
+                                source="Review loop",
+                            )
+                        with contextlib.suppress(HelmError, OSError):
+                            self.coordinator.stop_worker(reviewer_worker["id"])
+                        with contextlib.suppress(HelmError):
+                            choice = self.coordinator.pick_reviewer_agent(
+                                author.get("agent_id"),
+                                explicit=reviewer_agent,
+                                model=reviewer_model,
+                                exclude=(
+                                    None
+                                    if reviewer_agent
+                                    else ([previous] if previous else None)
+                                ),
+                            )
+                        reviewer_worker = None
+                        continue
+                    verdict = "review-unavailable"
+                    break
+                approved = round_verdict == "approved"
+                if approved:
+                    verdict = "approved"
+                    break
+                # Against the budget, not the original count: a retry consumed a
+                # `round_number` without consuming a review, so comparing to
+                # `rounds` would declare the loop out of rounds one round early and
+                # call a live disagreement unresolved.
+                if round_number >= rounds_budget:
+                    # Bounded on purpose: agreement reached because one side gave
+                    # up is not agreement, so the objection stands and a human
+                    # decides.
+                    verdict = "unresolved"
+                    break
+                author_before = self._message_count()
+                self.answer_worker(
+                    author["id"],
+                    "Review findings from an independent reviewer. Address them on your task "
+                    f"branch and commit, then report a result. Findings: {text}",
                 )
-            if self._await_terminal(
-                author["id"], after=author_before, timeout=timeout
-            ) is None:
-                verdict = "author-timeout"
                 with contextlib.suppress(HelmError, OSError):
                     self.coordinator.record_task_progress_summary(
                         task_id,
-                        f"author did not report back after review round {round_number}",
+                        f"author sent back after review round {round_number} to address reviewer findings",
                         source="Review loop",
                     )
-                break
-            if reviewer_worker is not None and self._keep_review_session_warm(reviewer_worker["id"]):
-                with contextlib.suppress(HelmError, OSError):
-                    self.coordinator.record_task_progress_summary(
-                        task_id,
-                        f"reviewer kept live for review round {round_number + 1}",
-                        source="Review loop",
-                    )
+                if self._await_terminal(
+                    author["id"], after=author_before, timeout=timeout
+                ) is None:
+                    verdict = "author-timeout"
+                    with contextlib.suppress(HelmError, OSError):
+                        self.coordinator.record_task_progress_summary(
+                            task_id,
+                            f"author did not report back after review round {round_number}",
+                            source="Review loop",
+                        )
+                    break
+                if reviewer_worker is not None and self._keep_review_session_warm(reviewer_worker["id"]):
+                    with contextlib.suppress(HelmError, OSError):
+                        self.coordinator.record_task_progress_summary(
+                            task_id,
+                            f"reviewer kept live for review round {round_number + 1}",
+                            source="Review loop",
+                        )
+        finally:
+            if scratch_made:
+                self._remove_review_scratch(task)
 
         if verdict in {"review-unavailable", "timeout"}:
             # The change is now UNREVIEWED, and nothing above says so where a
@@ -2395,6 +2427,9 @@ class HerdrAdapter:
             "reviewer_agent": choice["agent"],
             "independence": choice["independence"],
             "reviewer_reason": choice["reason"],
+            "review_method": review_method,
+            "review_method_applied": bool(method_applied and method_applied["applied"]),
+            "review_method_note": (method_applied or {}).get("note"),
             "verdict": verdict,
             "rounds": history,
         }
@@ -3475,6 +3510,38 @@ class HerdrAdapter:
             " -- it is empty: at this commit the branch makes no change against "
             "the review base" if empty else ""
         ), str(opened.get("episode") or "")
+
+    def _review_scratch(self, task: dict[str, Any], review_tip: str, fresh: bool) -> str:
+        """A standalone repository holding `review_tip` the reviewer may write in, or "".
+
+        A review method that proves findings by running them needs somewhere
+        to put a repro or a failing test, and the author's checkout is not
+        it. Nor is a linked worktree of it: that shares refs and config with
+        the author's repository, so `git update-ref` or `git config` there
+        reaches the author's branch and hooks. This is its own repository
+        with the reviewed commit fetched in: no branch, no remote, nothing
+        that leads back. A kept reviewer's next round (`fresh` false) fetches
+        the new tip into the same repository and keeps its untracked repros.
+        Hooks and fsmonitor stay off for Helm's own commands here, because
+        the reviewer can write this repository's config.
+        """
+        path = self.coordinator.review_scratch_path(task["id"])
+        if fresh or not (path / ".git").is_dir():
+            self._remove_review_scratch(task)
+        inert = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+        try:
+            if not path.exists():
+                path.mkdir(parents=True)
+                _git(path, "init", "--quiet")
+            _git(path, *inert, "fetch", "--quiet", "--no-tags", task["workspace"], review_tip)
+            _git(path, *inert, "checkout", "--quiet", "--detach", "--force", "FETCH_HEAD")
+        except (HelmError, OSError):
+            self._remove_review_scratch(task)
+            return ""
+        return str(path)
+
+    def _remove_review_scratch(self, task: dict[str, Any]) -> None:
+        shutil.rmtree(self.coordinator.review_scratch_path(task["id"]), ignore_errors=True)
 
     def _precomputed_diff(
         self, task: dict[str, Any], review_base: str, review_tip: str | None = None

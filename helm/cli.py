@@ -19,7 +19,7 @@ from typing import Any
 
 from . import watchdog as watchdog_module
 from .watchdog import DEFAULT_INTERVAL as WATCHDOG_DEFAULT_INTERVAL
-from .values import GRANTABLE_ACTIONS, NO_SKILL_SET, SKILL_SETS, TASK_SHAPES
+from .values import GRANTABLE_ACTIONS, NO_SKILL_SET, REVIEW_SKILL_SETS, SKILL_SETS, TASK_SHAPES
 from .coordinator.tidy import STALE_FOLLOW_UP_DAYS
 from .learned import bound_learned_knowledge
 from .naming import task_name, ticket_of
@@ -2759,6 +2759,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "model.default otherwise intercepts an unset reviewer model")
     review.add_argument("--reviewer-effort", choices=EFFORT_LEVELS,
         help="reasoning effort for the reviewer; unset leaves the runtime's own default")
+    review.add_argument("--skill-set",
+        help=f"skill set the reviewer reviews by ({', '.join([*REVIEW_SKILL_SETS, NO_SKILL_SET])}); "
+             "overrides the root's review.skill_set, must be enabled in skills.sets, "
+             "and is omitted on a runtime that cannot load it")
     review.add_argument(
         "--rounds", type=int, default=None,
         help="bounded disagreement rounds; default from the task's shape (small 1, standard 2, critical 3)",
@@ -6485,6 +6489,7 @@ def _cmd_review(ctx: _Context, args: argparse.Namespace) -> int | None:
         reviewer_effort=args.reviewer_effort,
         rounds=args.rounds,
         timeout=args.timeout,
+        skill_set=args.skill_set,
     )
     print(
         f"Review of {outcome['task_id']}: {outcome['verdict']} "
@@ -6492,6 +6497,14 @@ def _cmd_review(ctx: _Context, args: argparse.Namespace) -> int | None:
         f"independence={outcome['independence']})"
     )
     print(f"  {outcome['reviewer_reason']}")
+    if outcome.get("review_method") and outcome["review_method"] != NO_SKILL_SET:
+        if outcome.get("review_method_applied"):
+            print(f"  review method: {outcome['review_method']}")
+        else:
+            print(
+                f"  review method: {outcome['review_method']} requested, not applied: "
+                f"{outcome.get('review_method_note') or 'no reviewer launched'}"
+            )
     for entry in outcome["rounds"]:
         # Say where a verdict came from when it did not come the
         # normal way: a pane read is a recovery, not the record.

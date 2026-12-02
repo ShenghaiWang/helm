@@ -2449,6 +2449,20 @@ class Coordinator(
             for spill in [briefs / f"{task['id']}.md", *briefs.glob(f"{task['id']}-round-*.md")]:
                 with contextlib.suppress(OSError):
                     spill.unlink()
+        # A review's scratch repository is removed by the review loop itself,
+        # but a review ended by a signal never reaches that `finally`.
+        reviewers_live = any(
+            self._session_still_live(w)
+            for other in data.get("tasks", {}).values()
+            if other.get("role") == "reviewer" and other.get("reviews") == task["id"]
+            for w in self._task_workers(data, other["id"])
+        )
+        if not reviewers_live:
+            shutil.rmtree(self.review_scratch_path(task["id"]), ignore_errors=True)
+
+    def review_scratch_path(self, task_id: str) -> Path:
+        """Where a review of `task_id` keeps the reviewer's scratch repository."""
+        return self.store.directory / "reviews" / task_id / "scratch"
 
 
     # ---------- inspection ----------

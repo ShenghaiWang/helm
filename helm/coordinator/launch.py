@@ -55,6 +55,26 @@ from ..values import (
 )
 
 
+def _review_scratch_line(scratch: str | None) -> str:
+    """Where a reviewer working by a review method may write and run."""
+    if not scratch:
+        return (
+            "Helm made no scratch copy for this review: keep repros in your own "
+            "workspace and run them against the author's checkout without "
+            "writing to it."
+        )
+    return (
+        f"Helm made a scratch copy of the reviewed commit at {scratch}: a "
+        "standalone repository on no branch and with no remote, yours to "
+        "write, and removed when the review ends. Put repros and new tests there and run them there. It "
+        "holds tracked files only, with no installed dependencies, build "
+        "outputs or submodules; where a run needs those, run it read-only "
+        "against the author's checkout. The author's checkout and branch stay "
+        "exactly as your brief says: no edit, no stage, no commit, no checkout "
+        "change."
+    )
+
+
 def _memory_files_above(workspace: str | os.PathLike[str]) -> list[str]:
     """Every Claude Code memory file an ancestor of `workspace` could supply.
 
@@ -283,7 +303,14 @@ class LaunchMixin:
         # above nothing. They are the project's own instructions for doing a
         # kind of work, so they come after that project's knowledge, and they
         # are guidance a worker reads rather than authority it can invoke.
-        runtime = (agent or {}).get("runtime") or task.get("agent_id") or ""
+        # A configured profile is judged by the runtime it declares, not by
+        # its own id: a profile `claude-prof` running Claude Code is claude.
+        runtime = (
+            (agent or {}).get("runtime")
+            or ((agent or {}).get("profile") or {}).get("runtime")
+            or task.get("agent_id")
+            or ""
+        )
         skills = self.select_skills(project, task, runtime)
         if skills["selected"] or skills["problems"]:
             sections.append(
@@ -300,13 +327,17 @@ class LaunchMixin:
                     exists=bool(skills["selected"]),
                 )
             )
-        working_method = self._working_method(task.get("skill_set"), runtime)
+        reviewing = task.get("role") == "reviewer"
+        working_method = self._working_method(task.get("skill_set"), runtime, review=reviewing)
         if working_method["applied"]:
+            chosen = SKILL_SETS[working_method["id"]]
             sections.append(
                 self._knowledge_section(
                     "working-method",
                     "helm://task-skill-set",
-                    f"WORKING METHOD: {SKILL_SETS[working_method['id']].method}",
+                    f"REVIEW METHOD: {chosen.review} {_review_scratch_line(task.get('review_scratch'))}"
+                    if reviewing
+                    else f"WORKING METHOD: {chosen.method}",
                     boundary=SKILL_SET_BOUNDARY,
                 )
             )
