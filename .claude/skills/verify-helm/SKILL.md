@@ -90,6 +90,7 @@ python3.11 tools/verify/helm_verify.py all small rebase            # same, chose
 | `gates` | a lead (`helm lead --command`) is refused a standard task before gates; `gate propose` as the lead and `gate decide` as root; the task binds `gates.bound_task_id`; a second task on the spent pair is refused; a lead cannot decide its own gate |
 | `rebase` | two approved tasks off one base: the second plain `merge` is refused once the base moved, `merge --rebase` lands it, history stays linear |
 | `skillsets` | `--skill-set pstack` refused until `prefs set skills.sets pstack`, then recorded on the task; `prefs unset` restores |
+| `review-method` | with `skills.sets pstack` and `review.skill_set pstack`, `review` by a fake reviewer whose profile declares runtime claude: its context carries REVIEW METHOD, a scratch repo at `state/reviews/<task>/scratch` exists with no branch and no remote, a commit there leaves the author tip and checkout unchanged, the scratch is gone afterwards, the outcome prints `review method: pstack` |
 | `pending` | `pending --changes` announces a new result once and stays silent on the next call; `ack demo` clears plain `pending` |
 | `isolation` | the helper refuses both real checkouts; Helm runs with Herdr off and no worker marker; the project registered is the sandbox's |
 

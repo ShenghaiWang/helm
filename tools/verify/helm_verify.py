@@ -261,6 +261,24 @@ def fake_agent(argv: list[str]) -> int:
         push("result", f"added {name}")
     elif mode == "review":
         push("result", argv[1])
+    elif mode == "review-method":
+        # argv: report file, then the verdict. Records what a method reviewer can see and do.
+        seen = {"line": "REVIEW METHOD" in json.dumps(context)}
+        found = re.search(r"scratch copy of the reviewed commit at (\S+?):", json.dumps(context))
+        scratch = found.group(1) if found else ""
+        seen["scratch"] = scratch
+        if scratch and Path(scratch).is_dir():
+            def sg(*a: str) -> subprocess.CompletedProcess:
+                return subprocess.run(["git", "-C", scratch, "-c", "user.name=Fake Agent",
+                                       "-c", "user.email=fake@example.invalid", *a], text=True, capture_output=True)
+            (Path(scratch) / "repro.txt").write_text("repro\n", encoding="utf-8")
+            sg("add", "repro.txt")
+            seen["commit_code"] = sg("commit", "-qm", "repro").returncode
+            seen["branches"] = sg("branch", "--list").stdout.strip()
+            seen["remotes"] = sg("remote").stdout.strip()
+            seen["head"] = sg("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        Path(argv[1]).write_text(json.dumps(seen), encoding="utf-8")
+        push("result", argv[2])
     return 0
 
 
@@ -291,6 +309,8 @@ def populate_sandbox(path: Path) -> None:
     profiles = [
         {"id": "fake-reviewer", "command": shlex.split(fake_agent_command(root, "review", APPROVE))},
         {"id": "fake-rejecter", "command": shlex.split(fake_agent_command(root, "review", REJECT))},
+        {"id": "fake-method-reviewer", "runtime": "claude",
+         "command": shlex.split(fake_agent_command(root, "review-method", str(path / "evidence" / "method-report.json"), APPROVE))},
     ]
     (root / "agents.json").write_text(json.dumps(profiles, indent=2), encoding="utf-8")
     added = Sandbox(path).helm("project", "add", PROJECT, str(project), "--id", PROJECT)
@@ -442,6 +462,35 @@ def flow_skillsets(f: Flow) -> None:
     f.must("prefs", "unset", "skills.sets", what="prefs unset skills.sets")
 
 
+def flow_review_method(f: Flow) -> None:
+    f.must("prefs", "set", "skills.sets", "pstack", what="prefs set skills.sets pstack")
+    f.must("prefs", "set", "review.skill_set", "pstack", what="prefs set review.skill_set pstack")
+    task = f.create("add method probe", "--shape", "small", "--shape-reason", "one file")
+    f.work(task, "method.txt")
+    workspace = Path(f.sb.task(task)["workspace"])
+    tip = git(workspace, "rev-parse", "HEAD")
+    branch = f.sb.task(task)["branch"]
+    proc = f.must("review", task, "--reviewer-agent", "fake-method-reviewer", "--timeout", "90",
+                  what="review with a runtime-claude fake reviewer exits 0", says="review method: pstack")
+    report_file = f.sb.evidence / "method-report.json"
+    report = json.loads(report_file.read_text(encoding="utf-8")) if report_file.is_file() else {}
+    f.check(report.get("line") is True, "the reviewer's context contains REVIEW METHOD", str(report))
+    expected = f.sb.root / "state" / "reviews" / task / "scratch"
+    f.check(Path(report.get("scratch", "")).resolve() == expected.resolve(),
+            f"the scratch path is state/reviews/{task}/scratch", str(report.get("scratch")))
+    f.check("commit_code" in report, "the scratch existed while the reviewer ran", str(report))
+    f.check(not [b for b in report.get("branches", "x").splitlines() if not b.lstrip("* ").startswith("(HEAD detached")] and report.get("head") == "HEAD",
+            "the scratch has no branch (detached HEAD)", str(report))
+    f.check(report.get("remotes") == "", "the scratch has no remote", str(report))
+    f.check(report.get("commit_code") == 0, "the reviewer could commit in the scratch", str(report))
+    f.check(git(workspace, "rev-parse", "HEAD") == tip and git(workspace, "rev-parse", branch) == tip,
+            f"author tip {tip[:8]} and branch unchanged after the scratch commit")
+    f.check(git(workspace, "status", "--porcelain") == "", "author checkout is clean")
+    f.check(not expected.exists(), "the scratch is gone after the review")
+    f.must("prefs", "unset", "review.skill_set", what="prefs unset review.skill_set")
+    f.must("prefs", "unset", "skills.sets", what="prefs unset skills.sets")
+
+
 def flow_pending(f: Flow) -> None:
     f.run("pending", "--changes", what="pending --changes primes")
     task = f.create("add pending probe", "--shape", "small", "--shape-reason", "one file")
@@ -478,6 +527,7 @@ FLOWS = {
     "gates": flow_gates,
     "rebase": flow_rebase,
     "skillsets": flow_skillsets,
+    "review-method": flow_review_method,
     "pending": flow_pending,
     "isolation": flow_isolation,
 }

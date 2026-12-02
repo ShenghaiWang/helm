@@ -34,3 +34,4 @@ this index, then the feature file for the behaviour you are proving.
 - [Merge after the base moved](./merge-rebase.md) covers the fast-forward refusal and `merge --rebase` (`rebase`).
 - [Attention surface](./attention.md) covers `pending`, `pending --changes` and `ack` (`pending`).
 - [Skill sets](./skill-sets.md) covers `prefs set skills.sets` and `--skill-set` (`skillsets`).
+- [Review method](./review-method.md) covers the review skill set and its scratch repository (`review-method`).
