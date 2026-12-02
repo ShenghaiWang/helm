@@ -8,9 +8,12 @@ import io
 import itertools
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import textwrap
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -354,3 +357,101 @@ class ReviewMethodEndToEndTests(HelmTestCase):
              mock.patch.object(self.coordinator, "authority"):
             self.coordinator.archive_tasks([task["id"]])
         self.assertFalse(scratch.exists())
+
+    def _enclosing_repo(self) -> tuple[Path, callable]:
+        """Make the directory holding Helm's state a Git repository, as a Helm
+        root checkout is, and return a snapshot of everything Git could move."""
+        root = Path(self.temp.name)
+        self._git(root, "init", "-q")
+        (root / "tracked.txt").write_text("the root's own file\n")
+        self._git(root, "add", "tracked.txt")
+        self._git(root, "-c", "user.name=h", "-c", "user.email=h@example.invalid",
+                  "commit", "-qm", "root")
+
+        def snapshot() -> dict:
+            return {
+                "head": self._git(root, "rev-parse", "HEAD"),
+                "symbolic": self._run(root, "symbolic-ref", "-q", "HEAD").stdout,
+                "refs": self._git(root, "for-each-ref"),
+                "status": self._git(root, "status", "--porcelain", "--untracked-files=no"),
+                "tracked": (root / "tracked.txt").read_text() if (root / "tracked.txt").exists() else None,
+            }
+
+        return root, snapshot
+
+    def test_a_reviewer_that_locks_its_scratch_cannot_turn_the_next_review_on_the_root(self) -> None:
+        _root, snapshot = self._enclosing_repo()
+        before = snapshot()
+        task, tip = self._task(method_pref=True)
+
+        def trap(scratch: str) -> None:
+            inner = Path(scratch) / "trap"
+            inner.mkdir()
+            (inner / "f").write_text("unlistable\n")
+            inner.chmod(0)
+            self.addCleanup(lambda: inner.exists() and inner.chmod(0o700))
+
+        _outcome, first = self._cycle(task, during=trap)
+        _outcome, second = self._cycle(task)
+
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(Path(first["scratch"]).exists())
+        self.assertIsNotNone(second["scratch"], second["line"])
+        self.assertEqual(second["test_code"], 1, second["verdict"])
+        self.assertEqual(self._git(task["workspace"], "rev-parse", task["branch"]), tip)
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "needs a flag chmod cannot lift")
+    def test_a_scratch_that_cannot_be_cleared_is_refused_not_reused(self) -> None:
+        _root, snapshot = self._enclosing_repo()
+        before = snapshot()
+        task, _tip = self._task(method_pref=True)
+        scratch = self.state.directory / "reviews" / task["id"] / "scratch"
+
+        def pin(path: str) -> None:
+            stuck = Path(path) / "stuck.txt"
+            stuck.write_text("immutable\n")
+            os.chflags(stuck, stat.UF_IMMUTABLE)
+            self.addCleanup(lambda: stuck.exists() and os.chflags(stuck, 0))
+
+        self._cycle(task, during=pin)
+        self.assertTrue(scratch.exists())
+        outcome, second = self._cycle(task)
+
+        self.assertEqual(snapshot(), before)
+        self.assertIsNone(second["scratch"])
+        self.assertIn("scratch could not be cleared", second["line"])
+        self.assertIn("scratch could not be cleared", outcome["review_scratch_note"])
+        self.assertIn("scratch could not be cleared", self._printed(outcome))
+
+    def test_a_kept_round_rebuilds_a_scratch_that_is_no_longer_its_own_repository(self) -> None:
+        root, snapshot = self._enclosing_repo()
+        before = snapshot()
+        task, tip = self._task(method_pref=True)
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        for damage in ("delete", "symlink", "commondir"):
+            with self.subTest(damage=damage):
+                path, problem = adapter._review_scratch(task, tip, fresh=True)
+                self.assertEqual(problem, "")
+                scratch = Path(path)
+                (scratch / "repro.txt").write_text("kept untracked\n")
+                if damage == "delete":
+                    shutil.rmtree(scratch / ".git")
+                elif damage == "symlink":
+                    shutil.rmtree(scratch / ".git")
+                    (scratch / ".git").symlink_to(root / ".git")
+                else:
+                    (scratch / ".git" / "commondir").write_text(f"{root / '.git'}\n")
+                path, problem = adapter._review_scratch(task, tip, fresh=False)
+                self.assertEqual((path, problem), (str(scratch), ""))
+                self.assertFalse((scratch / "repro.txt").exists())
+                self.assertFalse((scratch / ".git").is_symlink())
+                self.assertEqual(self._git(scratch, "rev-parse", "HEAD"), tip)
+                self.assertEqual(self._git(scratch, "rev-parse", "--show-toplevel"), str(scratch.resolve()))
+                self.assertEqual(snapshot(), before)
+
+        path, _ = adapter._review_scratch(task, tip, fresh=True)
+        (Path(path) / "repro.txt").write_text("kept untracked\n")
+        self.assertEqual(adapter._review_scratch(task, tip, fresh=False), (path, ""))
+        self.assertTrue((Path(path) / "repro.txt").exists())
+        adapter._remove_review_scratch(task)
+        self.assertFalse(Path(path).exists())

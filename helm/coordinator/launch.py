@@ -55,11 +55,12 @@ from ..values import (
 )
 
 
-def _review_scratch_line(scratch: str | None) -> str:
+def _review_scratch_line(scratch: str | None, problem: str | None = None) -> str:
     """Where a reviewer working by a review method may write and run."""
     if not scratch:
+        why = f" ({problem})" if problem else ""
         return (
-            "Helm made no scratch copy for this review: keep repros in your own "
+            f"Helm made no scratch copy for this review{why}: keep repros in your own "
             "workspace and run them against the author's checkout without "
             "writing to it."
         )
@@ -335,7 +336,7 @@ class LaunchMixin:
                 self._knowledge_section(
                     "working-method",
                     "helm://task-skill-set",
-                    f"REVIEW METHOD: {chosen.review} {_review_scratch_line(task.get('review_scratch'))}"
+                    f"REVIEW METHOD: {chosen.review} {_review_scratch_line(task.get('review_scratch'), task.get('review_scratch_problem'))}"
                     if reviewing
                     else f"WORKING METHOD: {chosen.method}",
                     boundary=SKILL_SET_BOUNDARY,

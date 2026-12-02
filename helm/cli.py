@@ -6505,6 +6505,8 @@ def _cmd_review(ctx: _Context, args: argparse.Namespace) -> int | None:
                 f"  review method: {outcome['review_method']} requested, not applied: "
                 f"{outcome.get('review_method_note') or 'no reviewer launched'}"
             )
+        if outcome.get("review_scratch_note"):
+            print(f"  review scratch: none, {outcome['review_scratch_note']}")
     for entry in outcome["rounds"]:
         # Say where a verdict came from when it did not come the
         # normal way: a pane read is a recovery, not the record.

@@ -4,6 +4,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -62,6 +64,39 @@ def _write_private_text(path: Path, content: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
+
+
+def remove_tree(path: Path) -> str:
+    """Delete `path` and everything under it; "" once it is gone, else why not.
+
+    A tree another agent wrote can hold a directory it made unreadable, which
+    a plain `rmtree` cannot list and so cannot empty. Owner permissions are
+    put back first, never through a symlink, so only something the owner
+    cannot undo is left -- and that is reported rather than ignored.
+    """
+
+    def restore(entry: str) -> None:
+        mode = os.lstat(entry).st_mode
+        if stat.S_ISLNK(mode):
+            return
+        with contextlib.suppress(OSError):
+            os.chmod(entry, stat.S_IMODE(mode) | (0o700 if stat.S_ISDIR(mode) else 0o600))
+        if stat.S_ISDIR(mode):
+            with contextlib.suppress(OSError), os.scandir(entry) as entries:
+                for child in entries:
+                    restore(child.path)
+
+    if not os.path.lexists(path):
+        return ""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            restore(str(path))
+            shutil.rmtree(path)
+    except OSError as exc:
+        return f"{exc.strerror or exc}: {exc.filename or path}"
+    return f"still present: {path}" if os.path.lexists(path) else ""
 
 
 def inside(path: Path, parent: Path) -> bool:

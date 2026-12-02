@@ -40,6 +40,7 @@ from .paths import (
     canonical,
     inside,
     overlaps,
+    remove_tree,
 )
 from .state import SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS, StateStore, _migrate_state
 from .values import (
@@ -2458,7 +2459,7 @@ class Coordinator(
             for w in self._task_workers(data, other["id"])
         )
         if not reviewers_live:
-            shutil.rmtree(self.review_scratch_path(task["id"]), ignore_errors=True)
+            remove_tree(self.review_scratch_path(task["id"]))
 
     def review_scratch_path(self, task_id: str) -> Path:
         """Where a review of `task_id` keeps the reviewer's scratch repository."""
