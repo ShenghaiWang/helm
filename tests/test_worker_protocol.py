@@ -2370,6 +2370,11 @@ class ClaudeWorkersWatchTheirInboxTests(HelmTestCase):
         # And no auto memory: the memory directory is keyed to the enclosing
         # git repository, which for a foreman is the Helm root itself.
         self.assertIs(settings["autoMemoryEnabled"], False)
+        # The per-worker file widens nothing: no allow rules, no extra
+        # directories, no mode. The session's reach is its cwd (the worktree)
+        # plus the one --add-dir on the command line.
+        self.assertEqual(set(settings), {"claudeMdExcludes", "autoMemoryEnabled", "hooks"})
+        self.assertEqual(argv.count("--add-dir"), 1)
         for entry in excluded:
             directory = Path(entry).parent
             if directory.name == ".claude":

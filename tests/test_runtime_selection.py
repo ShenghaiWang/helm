@@ -150,6 +150,35 @@ class RuntimeSelectionTests(HelmTestCase):
         self.assertIn("CURSOR_API_KEY", runtime.env_passthrough)
         self.assertNotIn("CURSOR_MODEL", runtime.env_passthrough)
 
+    def test_claude_runtime_runs_every_form_in_bypass_mode_scoped_by_add_dir(self) -> None:
+        """Every Claude launch form runs in bypassPermissions, and only that.
+
+        A worker's pane has no human, so any narrower mode (acceptEdits,
+        default) turns each shell command into a stall. The prompts workers
+        still hit come from Claude Code's built-in rm check, which no mode or
+        allow rule skips; the core safety rules tell agents how to write a
+        removal it can resolve. Nothing here may grow a flag that widens the
+        session beyond its worker dir: no second --add-dir, no
+        --dangerously-skip-permissions.
+        """
+        runtime = runtimes.builtin_runtime("claude")
+        assert runtime is not None
+        forms = {
+            "interactive": runtime.interactive,
+            "noninteractive": runtime.noninteractive,
+            "turn_start": runtime.turn_start,
+            "turn_resume": runtime.turn_resume,
+        }
+        for name, form in forms.items():
+            argv = list(form)
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions", name)
+            self.assertEqual(argv.count("--permission-mode"), 1, name)
+            self.assertEqual(argv.count("--add-dir"), 1, name)
+            self.assertEqual(argv[argv.index("--add-dir") + 1], runtimes.WORKER_DIR_PLACEHOLDER, name)
+            self.assertNotIn("--dangerously-skip-permissions", argv, name)
+            self.assertNotIn("--allowedTools", argv, name)
+            self.assertEqual(argv[-1], runtimes.PROMPT_PLACEHOLDER, name)
+
     def test_devin_runtime_auto_approves_and_keeps_the_prompt_last(self) -> None:
         """`--permission-mode dangerous` is what makes Devin usable as a worker.
 

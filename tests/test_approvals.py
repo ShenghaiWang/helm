@@ -84,6 +84,22 @@ class ApprovalTests(HelmTestCase):
         self.assertIn("keep this project's knowledge isolated", rules)
         self.assertIn("never import another project's", rules)
 
+    def test_every_role_is_told_to_write_removals_the_safety_check_can_resolve(self) -> None:
+        # Claude Code's built-in rm check fires even under bypassPermissions,
+        # prompts in a pane nobody watches, and refuses after two minutes. The
+        # rule names the three shapes that trip it and the rewrites that do not.
+        for role in ("worker", "foreman", "reviewer"):
+            rules = core_safety_rules(role)
+            self.assertIn("Write every removal so its target can be read", rules)
+            for shape in ("rm -f $D/*.docx", "cd dir; rm -f *", "sh -c"):
+                self.assertIn(shape, rules)
+            self.assertIn('"${D:?}"/*.docx', rules)
+            self.assertIn("literal absolute path inside your worktree", rules)
+            # How a removal is written, never what may be removed.
+            self.assertIn("never what you may\n  remove: the protected-deletion rule above still holds", rules)
+        protected = CORE_SAFETY_RULES.index("Protected deletion is deletion that reaches outside")
+        self.assertLess(protected, CORE_SAFETY_RULES.index("Write every removal"))
+
     def test_each_role_reads_its_own_identity_above_one_shared_rule_set(self) -> None:
         # A lead used to open on "do the work here, do not delegate it onward"
         # directly above a brief forbidding it to do the work.
