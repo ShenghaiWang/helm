@@ -83,6 +83,7 @@ KEY_MODEL_EXCLUDE = "model.exclude"
 KEY_EFFORT_DEFAULT = "effort.default"
 KEY_EFFORT_RUNTIMES = "effort.runtimes"
 KEY_REVIEW_AGENT = "review.agent"
+KEY_REVIEW_MODEL = "review.model"
 KEY_CLEANUP_AFTER_MERGE = "cleanup.after_merge"
 KEY_EXECUTION_TURNS = "execution.turns"
 KEY_EVIDENCE_STANDARD = "evidence.standard"
@@ -160,6 +161,13 @@ SUPPORTED_KEYS: dict[str, tuple[bool, str]] = {
         "runtime this root reviews on, below an explicit --reviewer-agent and "
         "above automatic selection (independence is still enforced: a reviewer "
         "that would match the author is refused, not silently accepted)",
+    ),
+    KEY_REVIEW_MODEL: (
+        False,
+        "model every reviewer on this root runs, below an explicit --reviewer-model "
+        "and above a project pin or model.default, which describe what authors run "
+        "('runtime' leaves it to the reviewer runtime's own default); a reviewer "
+        "on the author's own model is still refused",
     ),
     KEY_REVIEW_SKILL_SET: (
         False,
@@ -321,6 +329,11 @@ class Preferences:
     #: reviewer past the independence rule: naming the author's own runtime
     #: here still yields a same-agent review, labelled as the weak check it is.
     review_agent: str | None = None
+    #: The model reviewers run. A project pin and `model.default` describe
+    #: what authors run, so a reviewer that inherited them ran the author's
+    #: model -- which the independence check then refuses. This is the
+    #: standing reviewer answer, so a lead's plain `helm review` still works.
+    review_model: str | None = None
     #: The skill set reviewers work by, one of `skill_sets` with a review
     #: method. Unset is the shipped default: a reviewer reads the diff.
     review_skill_set: str | None = None
@@ -397,6 +410,8 @@ class Preferences:
         review: dict[str, Any] = {}
         if self.review_agent:
             review["agent"] = self.review_agent
+        if self.review_model:
+            review["model"] = self.review_model
         if self.review_skill_set:
             review["skill_set"] = self.review_skill_set
         if review:
@@ -468,6 +483,8 @@ class Preferences:
             rows.append((KEY_SKILL_SETS, ", ".join(sorted(self.skill_sets))))
         if self.review_agent:
             rows.append((KEY_REVIEW_AGENT, self.review_agent))
+        if self.review_model:
+            rows.append((KEY_REVIEW_MODEL, self.review_model))
         if self.review_skill_set:
             rows.append((KEY_REVIEW_SKILL_SET, self.review_skill_set))
         if self.default_effort:
@@ -580,7 +597,12 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
     )
 
     review = _object(document.get("review"), "review", where)
-    _reject_unknown(review, {"agent", "skill_set"}, "review", where)
+    _reject_unknown(review, {"agent", "model", "skill_set"}, "review", where)
+    review_model = (
+        _model_id(review["model"], KEY_REVIEW_MODEL, where)
+        if review.get("model") is not None
+        else None
+    )
     review_agent = (
         _agent_id(review["agent"], "review.agent", where)
         if review.get("agent") is not None
@@ -692,6 +714,7 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
         excluded_agents=excluded,
         excluded_models=excluded_models,
         review_agent=review_agent,
+        review_model=review_model,
         review_skill_set=review_skill_set,
         model_runtimes=runtimes_by_family,
         model_prices=prices_by_model,
@@ -1040,6 +1063,11 @@ def apply(current: Preferences, key: str, values: Iterable[str] | None) -> Prefe
             review_section.pop("agent", None)
         else:
             review_section["agent"] = listed[0]
+    elif key == KEY_REVIEW_MODEL:
+        if listed is None:
+            review_section.pop("model", None)
+        else:
+            review_section["model"] = listed[0]
     elif key == KEY_REVIEW_SKILL_SET:
         if listed is None:
             review_section.pop("skill_set", None)

@@ -10,6 +10,7 @@ from unittest import mock
 
 from helm.core import HelmError, SafetyError
 from helm.herdr import HerdrAdapter
+from helm.preferences import Preferences
 
 from tests.support import FakeHerdr, HelmTestCase
 
@@ -168,6 +169,64 @@ class OutputsReviewTests(HelmTestCase):
 
 
 class SameModelReviewTests(HelmTestCase):
+    def _reviewer_model_created(self, task: dict, review_model: str | None, **kwargs) -> str | None:
+        """The model a review would create its reviewer task with, under `review.model`."""
+        created: list[str | None] = []
+
+        def capture(project_id, brief, **create_kwargs):
+            created.append(create_kwargs.get("model"))
+            raise HelmError("captured")
+
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        prefs = Preferences(review_model=review_model)
+        with mock.patch.object(self.coordinator, "preferences", return_value=prefs), \
+             mock.patch.object(self.coordinator, "create_task", side_effect=capture), \
+             mock.patch.object(self.coordinator, "pick_reviewer_agent", return_value=_PICK), \
+             self.assertRaisesRegex(HelmError, r"^captured$"):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1, **kwargs)
+        return created[0]
+
+    def _pin(self, project_id: str, model: str) -> None:
+        with self.coordinator.store.locked() as data:
+            data["projects"][project_id]["model"] = model
+
+    def test_review_model_outranks_the_pin_for_the_reviewer_only(self) -> None:
+        task = self._committed_task("reviewmodel", "claude-opus-5-5")
+        self._pin("reviewmodel", "claude-opus-5-5")
+        self.assertEqual(self._reviewer_model_created(task, "gpt-6"), "gpt-6")
+        self.assertEqual(
+            self._reviewer_model_created(task, "gpt-6", reviewer_model="claude-sonnet-5"),
+            "claude-sonnet-5",
+        )
+        model, _reason = self.coordinator._resolve_model(
+            self.coordinator.store.load()["projects"]["reviewmodel"], {"model": None}
+        )
+        self.assertEqual(model, "claude-opus-5-5", "authors still get the project pin")
+
+    def test_each_refusal_names_the_flag_or_preference_that_fixes_it(self) -> None:
+        task = self._committed_task("refusalfix", "claude-opus-5-5")
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        cases = [
+            ("review.model is the author's", Preferences(review_model="claude-opus-5-5"), {},
+             r"helm prefs set review\.model <another-model>`, since this root's review\.model"),
+            ("explicit flag", Preferences(), {"reviewer_model": "claude-opus-5-5"},
+             r"To fix: pass --reviewer-model <another-model>\.$"),
+        ]
+        for label, prefs, kwargs, says in cases:
+            with self.subTest(label), \
+                 mock.patch.object(self.coordinator, "preferences", return_value=prefs), \
+                 mock.patch.object(adapter, "launch_task") as launch, \
+                 self.assertRaisesRegex(HelmError, says):
+                adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1, **kwargs)
+            launch.assert_not_called()
+        self._pin("refusalfix", "claude-opus-5-5")
+        with self.assertRaisesRegex(
+            HelmError,
+            r"helm prefs set review\.model <another-model>` so reviewers stop inheriting "
+            r"what authors run \(project refusalfix pins model claude-opus-5-5\)",
+        ):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1)
+
     def _committed_task(self, name: str, model: str) -> dict:
         root = self.repo(name)
         project = self.coordinator.register_project(name.title(), str(root), project_id=name)

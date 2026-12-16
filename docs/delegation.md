@@ -393,8 +393,13 @@ Every review refuses a reviewer that would run on the model its author ran
 on, whatever runtime drives it, because an independent review means a
 different model and not merely a different process. That covers a model passed
 with `--reviewer-model` and one the reviewer would inherit from the project's
-pin or a root default. A model neither side names, such as a runtime's own
-default, cannot be compared and is not guessed.
+pin or a root default. It also covers a model the reviewer's own launch
+command selects. A model neither side names, such as a runtime's own default,
+cannot be compared and is not guessed. The commander's `review.model`
+preference is the standing reviewer model (see
+[runtimes.md](runtimes.md#root-local-operator-preferences)). It keeps a
+lead's plain `helm review` from inheriting the author's model, and the
+refusal names the flag or preference that resolves it.
 
 Only the root lowers a shape. Any caller may raise one, but a lead or worker
 that runs `helm task shape` to a smaller shape is refused, so an agent cannot

@@ -600,6 +600,29 @@ def flow_readonly_review(f: Flow) -> None:
     f.check(len(reviewer.get("review_tip") or "") == 64, "the round is pinned to a 64-hex outputs fingerprint",
             str(reviewer.get("review_tip")))
     f.refused("task", "approve", task, says="read-only", what="a reviewed read-only task still cannot be approved")
+    f.must("prefs", "set", "model.default", "claude-opus-5-5", what="root model.default is the author's model")
+    try:
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer",
+                  says="`helm prefs set review.model <another-model>` so reviewers stop inheriting what authors run "
+                       "(root preferences set model claude-opus-5-5)",
+                  what="a reviewer inheriting model.default is refused, naming review.model as the fix")
+        f.must("prefs", "set", "review.model", "claude-opus-5-5", what="prefs set review.model")
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer",
+                  says="since this root's review.model is the author's model",
+                  what="review.model equal to the author's model is still refused")
+        f.must("prefs", "set", "review.model", "runtime", what="prefs set review.model runtime")
+        f.run("review", task, "--reviewer-agent", "fake-reviewer", "--timeout", "90", expect=0, says="approved",
+              what="with review.model set, a plain review runs without inheriting model.default")
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer", "--reviewer-model", "claude-opus-5-5",
+                  says="To fix: pass --reviewer-model <another-model>.",
+                  what="an explicit --reviewer-model outranks review.model, and is refused when it is the author's")
+        keys = f.run("prefs", "keys", what="prefs keys exits 0")
+        f.check("review.model" in keys.stdout, "prefs keys lists review.model")
+        f.refused("prefs", "set", "review.model", "gpt-6", as_worker=f.sb.workers_of(task)[0]["id"],
+                  says="root", what="a worker cannot set review.model")
+    finally:
+        f.run("prefs", "unset", "review.model", what="prefs unset review.model")
+        f.run("prefs", "unset", "model.default", what="prefs unset model.default")
     empty = f.create("look at nothing", "--read-only")
     f.must("worker", "launch", empty, "--no-herdr", "--command", fake_agent_command(f.sb.root, "review", "nothing"),
            what="fake read-only worker that writes nothing")

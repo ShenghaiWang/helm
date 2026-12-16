@@ -2138,9 +2138,33 @@ class HerdrAdapter:
         # refused before an agent is spent on it rather than after.
         review_base = self._review_target(project, task)
         outputs_review = review_base is None
+        # A reviewer's model, most-specific-first: the flag, then this root's
+        # standing `review.model`, then whatever an author's task would get.
+        # Passed on as the reviewer task's own model, so it outranks the
+        # project pin and `model.default` at launch -- for reviewers only.
+        named_model = reviewer_model
+        if reviewer_model is None:
+            reviewer_model = self.coordinator.preferences().review_model
+        inherited, inherited_reason = self.coordinator._resolve_model(
+            project, {"model": reviewer_model}
+        )
+        other = "<another-model>"
+        if named_model:
+            fix = f"pass --reviewer-model {other}"
+        elif reviewer_model:
+            fix = (
+                f"pass --reviewer-model {other} for this review, or have the commander "
+                f"run `helm prefs set review.model {other}`, since this root's review.model "
+                "is the author's model"
+            )
+        else:
+            fix = (
+                f"have the commander run `helm prefs set review.model {other}` so "
+                f"reviewers stop inheriting what authors run ({inherited_reason}), or "
+                f"pass --reviewer-model {other} for this review"
+            )
         self.coordinator.refuse_same_model_review(
-            self._worker_model(author, task),
-            self.coordinator._resolve_model(project, {"model": reviewer_model})[0],
+            self._worker_model(author, task), inherited, fix
         )
         # How the reviewer works: `--skill-set`, else the root's
         # `review.skill_set`. Refused here, before any reviewer is spent.
@@ -4307,7 +4331,10 @@ class HerdrAdapter:
                     self.coordinator._load_agent_profiles(), choice["agent"], interactive=True
                 ).get("command")
         self.coordinator.refuse_same_model_review(
-            author_model, runtimes.model_in_command(command or [])
+            author_model,
+            runtimes.model_in_command(command or []),
+            f"pass another --reviewer-agent, or change the --model in {choice['agent']}'s "
+            "own launch command, which selects it",
         )
         return choice
 
