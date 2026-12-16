@@ -1533,6 +1533,68 @@ class LiveButSilentWorkerTests(HelmTestCase):
         # earlier was reported alive on exactly this line.
         self.assertNotIn("the session is alive", entry["detail"])
 
+    def _tree(self, worker, *, tool_cpu: tuple[float, float], tool_age: float = 2_100):
+        """Two samples of a worker's tree: its MCP server ticking, its tool running.
+
+        Whatever `_busy_child` would read from `ps`, in the order it reads it.
+        """
+        from helm.processes import ProcessRow
+
+        root = worker["pid"]
+
+        def sample(cpu: float, server_cpu: float) -> dict:
+            return {
+                root: ProcessRow(root, 1, 30.0, 10_000.0, "claude"),
+                root + 1: ProcessRow(root + 1, root, server_cpu, 9_995.0, "node"),
+                root + 2: ProcessRow(root + 2, root, 0.1, tool_age, "zsh"),
+                root + 3: ProcessRow(root + 3, root + 2, cpu, tool_age, "vitest"),
+            }
+
+        samples = iter([sample(tool_cpu[0], 1.0), sample(tool_cpu[1], 1.2)])
+        return mock.patch(
+            "helm.coordinator.health.process_tree",
+            side_effect=lambda pid: next(samples) if pid == root else {},
+            create=True,
+        )
+
+    def _verdict(self, worker):
+        with mock.patch.object(type(self.coordinator), "BUSY_SAMPLE_SECONDS", 0.0, create=True):
+            health = self.coordinator.worker_health(liveness=lambda w: True)
+        return {e["worker_id"]: e for e in health}[worker["id"]]
+
+    def test_a_silent_worker_waiting_on_its_own_busy_command_is_busy_not_stalled(self) -> None:
+        """A thirty-five minute test run prints nothing; that is not a stall."""
+        from helm.core import HEALTHY_WORKER_VERDICTS
+
+        worker = self._paneless("suite")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "busy", entry["detail"])
+        self.assertIn("busy: running vitest for 35m", entry["detail"])
+        self.assertIn(entry["verdict"], HEALTHY_WORKER_VERDICTS)
+
+    def test_a_silent_worker_whose_tree_is_idle_is_still_stalled(self) -> None:
+        """A hung tool and an agent at a prompt both sit at zero CPU.
+
+        Its MCP server ticking does not acquit it: that started with the
+        session, and so did every process an idle agent keeps.
+        """
+        worker = self._paneless("hung")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 400.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+        self.assertNotIn("busy", entry["detail"])
+
+    def test_busy_buys_a_long_ceiling_not_silence_forever(self) -> None:
+        worker = self._paneless("spinning")
+        self._age(worker, 6_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0), tool_age=6_000):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+        self.assertIn("still running vitest (100m) past the 90m busy ceiling", entry["detail"])
+
     def test_a_provider_that_says_the_session_is_gone_settles_it_as_died(self) -> None:
         worker = self._paneless("gone")
         self._age(worker, 320)
