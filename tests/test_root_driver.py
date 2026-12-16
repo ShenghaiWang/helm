@@ -300,8 +300,14 @@ class RootDriverTests(HelmTestCase):
         """The role document comes first, so the brief limit cut the request."""
         project = self._project("longask")
         finished = self.coordinator.create_task(project["id"], "a first line\n" + "body " * 500)
-        with self.coordinator.store.locked() as data:
-            data["tasks"][finished["id"]]["status"] = "completed"
+        # Only a branch with a commit its base lacks is unmerged work.
+        self.coordinator.launch_worker(finished["id"], [sys.executable, "-c", (
+            "from pathlib import Path; import subprocess; "
+            "Path('change.txt').write_text('worker'); "
+            "subprocess.run(['git','add','change.txt'],check=True); "
+            "subprocess.run(['git','commit','-m','worker change'],check=True)"
+        )])
+        self.assertEqual(self.coordinator.store.load()["tasks"][finished["id"]]["status"], "completed")
         request = "please do this: " + "detail " * 3000 + "AND THE LAST STEP"
         lead = self.coordinator.create_foreman_task(project["id"], request=request)
         self.assertLessEqual(len(lead["brief"]), 20_000)
