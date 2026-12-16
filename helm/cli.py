@@ -4101,7 +4101,7 @@ def _cmd_run(ctx: _Context, args: argparse.Namespace) -> int | None:
             task["id"], args.worker_command_text, wait=not args.asynchronous
         )
         mode = (
-            "herdr"
+            (worker.get("presentation") or "herdr")
             if worker.get("execution") == "herdr"
             else "process fallback (Herdr unavailable)"
         )
@@ -5092,7 +5092,11 @@ def _cmd_herdr(ctx: _Context, args: argparse.Namespace) -> int | None:
             domain=args.domain,
             agent=args.agent,
         )
-        mode = "herdr" if worker.get("execution") == "herdr" else "terminal fallback"
+        mode = (
+            (worker.get("presentation") or "herdr")
+            if worker.get("execution") == "herdr"
+            else "terminal fallback"
+        )
         _ensure_foreman(
             coordinator, worker["project_id"],
             ticket=_ticket_of_task(coordinator, worker.get("task_id")),
@@ -6107,7 +6111,7 @@ def _cmd_foreman(ctx: _Context, args: argparse.Namespace) -> int | None:
             task["id"], args.worker_command_text, wait=False
         )
         mode = (
-            "herdr"
+            (worker.get("presentation") or "herdr")
             if worker.get("execution") == "herdr"
             else "process fallback (Herdr unavailable)"
         )

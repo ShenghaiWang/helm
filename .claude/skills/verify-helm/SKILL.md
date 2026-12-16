@@ -29,7 +29,8 @@ Read this before anything else. The real root's `state/` holds live tasks.
   inherited `GIT_DIR` or `GIT_WORK_TREE` would aim git at another
   repository; the helper's own git calls are stripped the same way) and sets
   `HELM_ROOT=<sandbox>/root`, `HELM_STATE_DIR=<sandbox>/root/state`,
-  `HERDR_ENV=0` (no real Herdr workspaces), `HELM_HC=0`, `HELM_AGENT=none`
+  `HERDR_ENV=0` (no real Herdr workspaces), `HELM_HC=0`,
+  `HELM_PRESENTATION=process` (no Orca terminals either), `HELM_AGENT=none`
   (no runtime detection) and `HELM_NO_COLOR=1`. A plain `python3 -m helm` in
   an agent shell inherits `HERDR_ENV=1` and the session's root; do not use it
   here.

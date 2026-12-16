@@ -100,6 +100,7 @@ def helm_env(root: Path) -> dict[str, str]:
         "HELM_STATE_DIR": str(root / "state"),
         "HERDR_ENV": "0",
         "HELM_HC": "0",
+        "HELM_PRESENTATION": "process",
         "HELM_AGENT": "none",
         "HELM_NO_COLOR": "1",
         "PYTHONPATH": str(CHECKOUT),

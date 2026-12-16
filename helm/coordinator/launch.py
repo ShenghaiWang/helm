@@ -1009,6 +1009,8 @@ class LaunchMixin:
         command_args: list[str],
         *,
         execution: str,
+        presentation: str | None = None,
+        presentation_env: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         if task["status"] not in {"allocated"}:
             raise HelmError(f"task cannot launch a worker from status {task['status']}")
@@ -1219,18 +1221,10 @@ class LaunchMixin:
                 # A worker's environment is scrubbed, which also stripped the
                 # marker its own `helm worker message` needs to route a push to
                 # the project's pane -- so pushes were recorded but never
-                # displayed.  Restore it only for a Herdr-executed worker, as
-                # one explicit per-assignment value rather than by widening the
-                # global allowlist.
-                **({"HERDR_ENV": "1"} if execution == "herdr" else {}),
-                # The same marker for a worker presented through hc rather than
-                # the session-scoped herdr CLI: a herdr-executed worker in a
-                # session that is not Herdr's was laid out by `HcHerdrClient`.
-                **(
-                    {"HELM_HC": "1"}
-                    if execution == "herdr" and os.environ.get("HERDR_ENV") != "1"
-                    else {}
-                ),
+                # displayed.  Restore it only for a presented worker, as
+                # explicit per-assignment values from the host that laid it
+                # out, rather than by widening the global allowlist.
+                **(self._presentation_env(execution, presentation_env)),
                 # An agent CLI cannot authenticate out of a scrubbed
                 # environment. Forward only the variables the selected runtime
                 # declares, for this one assignment; every other ambient
@@ -1260,6 +1254,8 @@ class LaunchMixin:
             "agent_reason": selected_agent["reason"],
             "agent_profile": selected_agent.get("profile", {}).get("source"),
             "execution": execution,
+            # Which host shows the pane (herdr, hc, orca). One per worker.
+            "presentation": presentation if execution == "herdr" else None,
             "execution_mode": mode,
             "agent_session_id": preset_session,
             "external": True,
@@ -1288,6 +1284,17 @@ class LaunchMixin:
         data["workers"][worker_id] = worker
         task["status"] = "running"
         return worker, runner_command
+
+    @staticmethod
+    def _presentation_env(execution: str, given: dict[str, str] | None) -> dict[str, str]:
+        if execution != "herdr":
+            return {}
+        if given is not None:
+            return dict(given)
+        # A client that does not say: the markers Herdr and hc have always had.
+        if os.environ.get("HERDR_ENV") == "1":
+            return {"HERDR_ENV": "1"}
+        return {"HERDR_ENV": "1", "HELM_HC": "1"}
 
     def _execution_mode(self, project: dict[str, Any], execution: str) -> str:
         """`turns` or `session`, most-specific-first: the project's own pin,
@@ -1352,6 +1359,8 @@ class LaunchMixin:
         execution: str = "external",
         domain: str | None = None,
         agent: str | None = None,
+        presentation: str | None = None,
+        presentation_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Persist an assignment for a presentation adapter to start.
 
@@ -1388,7 +1397,8 @@ class LaunchMixin:
             existing_workers = set(data["workers"])
             try:
                 worker, _ = self._prepare_worker_locked(
-                    data, project, task, command_args, execution=execution
+                    data, project, task, command_args, execution=execution,
+                    presentation=presentation, presentation_env=presentation_env,
                 )
                 self._message(
                     data,

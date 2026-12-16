@@ -24,7 +24,8 @@ for delegated work only when Helm also has a built-in entry or an
 `agents.json` profile with a real launch command, environment passthrough,
 and any availability check it needs.
 
-A worker is started in its interactive form inside a Herdr pane, where it has
+A worker is started in its interactive form inside a Herdr pane (or an Orca
+terminal, see [orca.md](orca.md)), where it has
 a real terminal, and in its non-interactive print form on the process
 fallback, where a full-screen TUI would only write escape noise into the log.
 

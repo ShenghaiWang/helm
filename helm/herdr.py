@@ -89,6 +89,11 @@ class HerdrNotFound(HerdrUnavailable):
 DEFAULT_WAIT_TIMEOUT = 5.0
 
 
+def _explicit_presentation() -> str:
+    """`HELM_PRESENTATION`: herdr, hc, orca or process; empty means detect."""
+    return os.environ.get("HELM_PRESENTATION", "").strip().lower()
+
+
 class HerdrClient(Protocol):
     """Small transport boundary used by :class:`HerdrAdapter` and its tests."""
 
@@ -124,14 +129,22 @@ class HerdrClient(Protocol):
 class SubprocessHerdrClient:
     """Use the installed Herdr CLI without making it part of Helm's core path."""
 
+    presentation = "herdr"
+
     def __init__(self, executable: str | Sequence[str] = "herdr"):
         self.executable = list(executable) if not isinstance(executable, str) else [executable]
 
     def available(self) -> bool:
         # Herdr's CLI is session-scoped. Outside a Herdr-managed pane there
         # is no safe caller context, so Helm must use its core fallback rather
-        # than risk touching an ambient/default session.
+        # than risk touching an ambient/default session. An explicit
+        # HELM_PRESENTATION naming another host turns it off.
+        if _explicit_presentation() not in ("", "herdr"):
+            return False
         return os.environ.get("HERDR_ENV") == "1" and shutil.which(self.executable[0]) is not None
+
+    def worker_environment(self) -> dict[str, str]:
+        return {"HELM_PRESENTATION": "herdr", "HERDR_ENV": "1"}
 
     def _call(self, args: Sequence[str], *, timeout: float | None = None) -> dict[str, Any]:
         if not self.available():
@@ -342,6 +355,7 @@ class HcHerdrClient:
     one from the Herdr app or with `hc attach <pane id>`.
     """
 
+    presentation = "hc"
     OWNER_LABEL = "helm.owner=helm"
     #: Matches the env Herdr tabs get, for the same reason: see
     #: `SubprocessHerdrClient.TAB_ENVIRONMENT`. `hc run` has no --env, so the
@@ -371,12 +385,18 @@ class HcHerdrClient:
         of Herdr's `HERDR_ENV=1`. Being installed is never enough, so a test
         suite or a background job on this machine cannot open terminals.
         """
+        explicit = _explicit_presentation()
+        if explicit:
+            return explicit == "hc" and shutil.which(self.executable[0]) is not None
         choice = os.environ.get("HELM_HC", "").strip()
         if choice == "0":
             return False
         if choice != "1" and not os.environ.get("HC_TERMINAL_ID"):
             return False
         return shutil.which(self.executable[0]) is not None
+
+    def worker_environment(self) -> dict[str, str]:
+        return {"HELM_PRESENTATION": "hc", "HELM_HC": "1"}
 
     def _call(
         self, args: Sequence[str], *, timeout: float | None = None
@@ -618,17 +638,47 @@ class HcHerdrClient:
 def default_client() -> HerdrClient:
     """The presentation client this session should use.
 
-    Herdr's session-scoped CLI wins when this session is inside it. hc is
-    used when this session opted into it. Otherwise the Herdr client is returned
-    unavailable, which is what sends delegation to the process launcher.
+    An explicit `HELM_PRESENTATION` (herdr, hc, orca, process) wins. Otherwise
+    Herdr's session-scoped CLI when this session is inside Herdr, then Orca
+    when it is inside an Orca terminal and Orca answers, then hc when this
+    session opted into it. Being installed is never enough. Otherwise the
+    Herdr client is returned unavailable, which is what sends delegation to
+    the process launcher.
     """
+    from .orca import OrcaClient
+
     herdr = SubprocessHerdrClient()
     if herdr.available():
         return herdr
+    orca = OrcaClient()
+    if orca.chosen() and orca.available():
+        return orca
     hc = HcHerdrClient()
     if hc.available():
         return hc
     return herdr
+
+
+def presentation_choice() -> tuple[str, str]:
+    """Which host `default_client` picks, and why, for `helm doctor`."""
+    from .orca import OrcaClient, inside_orca
+
+    explicit = _explicit_presentation()
+    client = default_client()
+    chosen = getattr(client, "presentation", "herdr") if client.available() else "process"
+    if explicit:
+        reason = f"HELM_PRESENTATION={explicit}"
+    elif chosen == "herdr":
+        reason = "inside Herdr (HERDR_ENV=1)"
+    elif chosen == "orca":
+        reason = "inside an Orca terminal (ORCA_TERMINAL_HANDLE)"
+    elif chosen == "hc":
+        reason = "hc opted in"
+    elif inside_orca() and not OrcaClient().available():
+        reason = "inside Orca, but Orca did not answer"
+    else:
+        reason = "no presentation host detected"
+    return chosen, reason
 
 
 class PanePresence:
@@ -877,6 +927,13 @@ class HerdrAdapter:
     def __init__(self, coordinator: Coordinator, client: HerdrClient | None = None):
         self.coordinator = coordinator
         self.client = client or default_client()
+        bind = getattr(self.client, "bind_state", None)
+        if bind is not None:
+            bind(coordinator.store.directory)
+        #: The host this session presents through. Records carry it, and a
+        #: record from another host is never read as gone here: its ids mean
+        #: nothing to this client.
+        self.presentation = getattr(self.client, "presentation", "herdr")
         self._layout_depth = threading.local()
 
     @contextlib.contextmanager
@@ -1166,6 +1223,26 @@ class HerdrAdapter:
         state.setdefault("workers", {})
         return state
 
+    def _worker_environment(self) -> dict[str, str] | None:
+        """What a worker needs to reach this session's host from its scrubbed env."""
+        method = getattr(self.client, "worker_environment", None)
+        return method() if method is not None else None
+
+    def _mine(self, record: Any) -> Any:
+        """`record` when this session's host can act on it, else None.
+
+        One host per worker: a pane id recorded through Orca means nothing to
+        Herdr, and asking Herdr about it would read as "gone" and orphan a
+        live worker. Records written before hosts were recorded belong to the
+        Herdr family, which herdr and hc have always shared.
+        """
+        if not isinstance(record, dict):
+            return record
+        host = record.get("presentation")
+        if host is None:
+            return record if self.presentation in ("herdr", "hc") else None
+        return record if host == self.presentation else None
+
     @staticmethod
     def _owned(record: dict[str, Any], description: str) -> None:
         if record.get("owned") is not True:
@@ -1200,7 +1277,7 @@ class HerdrAdapter:
     def _remove_provisional_layouts(self, *, project_id: str | None) -> None:
         data = self.coordinator.store.load()
         state = self._herdr_state(data)
-        project = state["projects"].get(project_id) if project_id else None
+        project = self._mine(state["projects"].get(project_id)) if project_id else None
         if project is None:
             return
         self._close_layout(project)
@@ -1231,6 +1308,11 @@ class HerdrAdapter:
         data = self.coordinator.store.load()
         state = self._herdr_state(data)
         existing = state["projects"].get(project["id"])
+        if existing is not None and self._mine(existing) is None:
+            raise HerdrUnavailable(
+                f"project {project['id']}'s space is in {existing.get('presentation')}, "
+                f"not {self.presentation}"
+            )
         if existing is not None:
             self._owned(existing, f"workspace for project {project['id']}")
             if self._recorded_workspace_is_live(existing["workspace_id"]):
@@ -1255,6 +1337,7 @@ class HerdrAdapter:
                 "label": label,
                 "color": project["color"],
                 "owned": True,
+                "presentation": self.presentation,
                 "created_at": now(),
             }
         except HerdrUnavailable:
@@ -1305,6 +1388,7 @@ class HerdrAdapter:
             "cwd": worker["workspace"],
             "label": label,
             "owned": True,
+            "presentation": self.presentation,
             "created_at": now(),
             "routed_message_ids": [],
         }
@@ -1319,6 +1403,7 @@ class HerdrAdapter:
             layout
             for layout in self._herdr_state(data)["workers"].values()
             if layout.get("owned") is True
+            and self._mine(layout) is not None
             and layout.get("ticket") == ticket
             and layout.get("project_id") == project_layout["project_id"]
             and layout.get("workspace_id") == project_layout["workspace_id"]
@@ -1387,7 +1472,7 @@ class HerdrAdapter:
         """
         data = self.coordinator.store.load()
         workers = self._herdr_state(data).get("workers", {})
-        layout = workers.get(worker_id) or {}
+        layout = self._mine(workers.get(worker_id)) or {}
         tab_id = layout.get("tab_id")
         if not tab_id:
             return
@@ -1395,6 +1480,7 @@ class HerdrAdapter:
             other_id
             for other_id, other in workers.items()
             if other_id != worker_id
+            and self._mine(other) is not None
             and other.get("tab_id") == tab_id
             and not self._pane_gone(other.get("pane_id"))
         ]
@@ -1457,10 +1543,10 @@ class HerdrAdapter:
     def _route_messages(self, worker: dict[str, Any]) -> None:
         data = self.coordinator.store.load()
         state = self._herdr_state(data)
-        layout = state["workers"].get(worker["id"])
+        layout = self._mine(state["workers"].get(worker["id"]))
         # One space per project: messages land in that project's own overview
         # pane rather than a separate global workspace.
-        project_layout = state["projects"].get(worker["project_id"])
+        project_layout = self._mine(state["projects"].get(worker["project_id"]))
         if layout is None or project_layout is None:
             return
         self._owned(layout, f"tab for worker {worker['id']}")
@@ -1573,6 +1659,8 @@ class HerdrAdapter:
             execution="herdr",
             domain=domain,
             agent=agent,
+            presentation=self.presentation,
+            presentation_env=self._worker_environment(),
         )
         snapshot = self.coordinator.store.load()
         ticket = self._ticket_for(task, snapshot)
@@ -1689,7 +1777,7 @@ class HerdrAdapter:
         if not self.client.available():
             return False
         data = self.coordinator.store.load()
-        layout = self._herdr_state(data)["workers"].get(worker["id"])
+        layout = self._mine(self._herdr_state(data)["workers"].get(worker["id"]))
         if not layout:
             return None
         for method_name in ("worker_status", "pane_status"):
@@ -2651,7 +2739,7 @@ class HerdrAdapter:
         if not self.client.available():
             return False
         data = self.coordinator.store.load()
-        project_layout = self._herdr_state(data)["projects"].get(notice["project_id"])
+        project_layout = self._mine(self._herdr_state(data)["projects"].get(notice["project_id"]))
         if project_layout is None:
             return False
         self._owned(project_layout, f"workspace for project {notice['project_id']}")
@@ -2731,7 +2819,8 @@ class HerdrAdapter:
             self.coordinator.capture_evidence(worker_id)
         stopped = self.coordinator.stop_worker(worker_id, reason)
         data = self.coordinator.store.load()
-        layout = self._herdr_state(data).get("workers", {}).get(worker_id) or {}
+        # Another host's pane is that host's to close: its record stays for it.
+        layout = self._mine(self._herdr_state(data).get("workers", {}).get(worker_id)) or {}
         tab_id = layout.get("tab_id")
         stopped["tab_closed"] = False
         if tab_id:
@@ -2820,6 +2909,8 @@ class HerdrAdapter:
             worker = data.get("workers", {}).get(worker_id)
             tab_id = layout.get("tab_id")
             if worker is None or not tab_id or worker.get("status") == "running":
+                continue
+            if self._mine(layout) is None:
                 continue
             task = data.get("tasks", {}).get(worker.get("task_id"))
             if task is None:
@@ -2956,7 +3047,7 @@ class HerdrAdapter:
         for project_id, layout in state.get("projects", {}).items():
             project = data["projects"].get(project_id)
             workspace_id = layout.get("workspace_id")
-            if project is None or not workspace_id:
+            if project is None or not workspace_id or self._mine(layout) is None:
                 continue
             label = self._workspace_label(project)
             try:
@@ -2968,7 +3059,7 @@ class HerdrAdapter:
         for worker_id, layout in state.get("workers", {}).items():
             tab_id = layout.get("tab_id")
             worker = data.get("workers", {}).get(worker_id)
-            if not tab_id or worker is None:
+            if not tab_id or worker is None or self._mine(layout) is None:
                 continue
             task = data.get("tasks", {}).get(worker.get("task_id"))
             label = self._worker_label(task or {}, worker, data, layout)
@@ -4121,7 +4212,7 @@ class HerdrAdapter:
             # reading "no pane" as "nothing to see" closed the space on the
             # very change the commander still had to act on.
             return False
-        if self._herdr_state(data)["projects"].get(project_id) is None:
+        if self._mine(self._herdr_state(data)["projects"].get(project_id)) is None:
             return False
         return self.cleanup_project(project_id)
 
@@ -4347,7 +4438,7 @@ class HerdrAdapter:
             return ""
         data = self.coordinator.store.load()
         worker = data.get("workers", {}).get(worker_id) or {}
-        layout = self._herdr_state(data)["workers"].get(worker_id)
+        layout = self._mine(self._herdr_state(data)["workers"].get(worker_id))
         if layout is None:
             return ""
         self._owned(layout, f"tab for worker {worker_id}")
@@ -4562,7 +4653,7 @@ class HerdrAdapter:
                 return False
             with contextlib.suppress(OSError):
                 stop.unlink()
-        layout = self._herdr_state(data)["workers"].get(worker_id)
+        layout = self._mine(self._herdr_state(data)["workers"].get(worker_id))
         if layout and self.client.available():
             with contextlib.suppress(HerdrUnavailable, HerdrNotFound):
                 self.client.pane_run(layout["pane_id"], self._runner_command(worker))
@@ -4622,7 +4713,7 @@ class HerdrAdapter:
         if send_keys is None:
             return False
         data = self.coordinator.store.load()
-        layout = self._herdr_state(data)["workers"].get(worker_id)
+        layout = self._mine(self._herdr_state(data)["workers"].get(worker_id))
         if layout is None:
             return False
         self._owned(layout, f"tab for worker {worker_id}")
@@ -4657,7 +4748,7 @@ class HerdrAdapter:
             return False
         if not self.client.available():
             return False
-        layout = self._herdr_state(data)["workers"].get(worker_id)
+        layout = self._mine(self._herdr_state(data)["workers"].get(worker_id))
         if not layout or not layout.get("pane_id"):
             return False
         alive = self._provider_worker_alive(worker)
@@ -4771,7 +4862,7 @@ class HerdrAdapter:
         task_workers = [
             worker
             for worker in state["workers"].values()
-            if worker.get("task_id") == task_id
+            if worker.get("task_id") == task_id and self._mine(worker) is not None
         ]
         cleaned = False
         for worker in task_workers:
@@ -4803,14 +4894,14 @@ class HerdrAdapter:
         if live:
             raise SafetyError(f"refusing Herdr project cleanup while worker {live[0]['id']} is still running")
         state = self._herdr_state(data)
-        project = state["projects"].get(project_id)
+        project = self._mine(state["projects"].get(project_id))
         if project is None:
             return False
         self._owned(project, f"workspace for project {project_id}")
         workers = [
             worker
             for worker in state["workers"].values()
-            if worker.get("project_id") == project_id
+            if worker.get("project_id") == project_id and self._mine(worker) is not None
         ]
         # A resource that is already gone is the outcome this method wants, not
         # a failure -- and after a human closes the space by hand, every one of

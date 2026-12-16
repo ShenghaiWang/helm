@@ -314,6 +314,41 @@ class RootChecksTests(DoctorTestCase):
             finding = self.finding(self.report(helm_root), "root.herdr")
         self.assertEqual(finding.severity, doctor.ERROR)
 
+    def test_orca_outside_an_orca_terminal_is_informational_and_never_asked(self) -> None:
+        helm_root, _ = self.sound_root()
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "0", "ORCA_TERMINAL_HANDLE": "",
+                                          "HELM_PRESENTATION": ""}), \
+                mock.patch("helm.orca.subprocess.run") as run:
+            finding = self.finding(self.report(helm_root), "root.orca")
+        self.assertEqual(finding.severity, doctor.OK)
+        self.assertIn("presentation: process", finding.message)
+        run.assert_not_called()
+
+    def test_orca_wanted_but_not_answering_is_a_broken_requirement(self) -> None:
+        helm_root, _ = self.sound_root()
+        down = mock.Mock(returncode=0, stderr="", stdout=json.dumps(
+            {"ok": True, "result": {"runtime": {"reachable": False}}}
+        ))
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "0", "ORCA_TERMINAL_HANDLE": "term_1",
+                                          "HELM_PRESENTATION": "", "HELM_ORCA_BIN": "/bin/sh"}), \
+                mock.patch("helm.orca.subprocess.run", return_value=down):
+            finding = self.finding(self.report(helm_root), "root.orca")
+        self.assertEqual(finding.severity, doctor.ERROR)
+        self.assertIn("did not answer", finding.message)
+
+    def test_orca_reachable_names_the_host_it_picks(self) -> None:
+        helm_root, _ = self.sound_root()
+        up = mock.Mock(returncode=0, stderr="", stdout=json.dumps(
+            {"ok": True, "result": {"runtime": {"reachable": True, "appVersion": "1.2.3"}}}
+        ))
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "0", "ORCA_TERMINAL_HANDLE": "term_1",
+                                          "HELM_PRESENTATION": "", "HELM_ORCA_BIN": "/bin/sh"}), \
+                mock.patch("helm.orca.subprocess.run", return_value=up):
+            finding = self.finding(self.report(helm_root), "root.orca")
+        self.assertEqual(finding.severity, doctor.OK)
+        self.assertIn("Orca 1.2.3", finding.message)
+        self.assertIn("presentation: orca (inside an Orca terminal", finding.message)
+
     def test_no_resolvable_root_reports_the_root_and_stops(self) -> None:
         coordinator = Coordinator(self.state)
         report = doctor.run(coordinator, None, "anything")
