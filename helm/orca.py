@@ -439,11 +439,6 @@ class OrcaClient:
     ) -> str:
         handle = terminal.get("handle")
         incarnation = terminal.get("incarnationId")
-        if handle and not incarnation:
-            # It exists and it is Helm's, but without its incarnation Helm
-            # could never prove it again: close it rather than leave it open.
-            with contextlib.suppress(HerdrUnavailable):
-                self._call(["terminal", "close", "--terminal", str(handle)])
         if not handle or not incarnation:
             raise HerdrUnavailable("Orca did not return a terminal handle and incarnation")
         with self._ledger() as ledger:
@@ -469,7 +464,20 @@ class OrcaClient:
             "--command", self._cd(cwd), "--keep-open",
         ])
         terminal = (reply.get("result") or {}).get("terminal") or {}
-        return self._record(terminal, workspace=workspace, tab=tab, placement=placement, home=home)
+        try:
+            return self._record(terminal, workspace=workspace, tab=tab, placement=placement, home=home)
+        except BaseException as exc:
+            # The terminal exists but Helm could not take ownership of it, so
+            # it could never be proven or closed later: close it now.
+            handle = terminal.get("handle")
+            if handle:
+                try:
+                    self._run(["terminal", "close", "--terminal", str(handle)])
+                except HerdrUnavailable as close_error:
+                    raise HerdrUnavailable(
+                        f"{exc}; Orca terminal {handle!r} is left open and unrecorded: {close_error}"
+                    ) from exc
+            raise
 
     def workspace_create(
         self, label: str, cwd: str | None = None, home: str | None = None

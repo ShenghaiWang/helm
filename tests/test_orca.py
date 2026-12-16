@@ -235,6 +235,16 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
         open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
         self.assertEqual(open_terminals, [lead])
 
+    def test_a_terminal_helm_cannot_write_down_is_closed_not_orphaned(self) -> None:
+        lead = self.client.workspace_create("w")["result"]["root_pane"]["pane_id"]
+        state_dir = self.client.state_dir
+        state_dir.chmod(0o500)
+        self.addCleanup(state_dir.chmod, 0o700)
+        with self.assertRaises(OSError):
+            self.client.pane_split(lead, "right", "/tmp")
+        open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
+        self.assertEqual(open_terminals, [lead])
+
     def test_no_call_can_take_focus_or_reach_beyond_one_terminal(self) -> None:
         space = self.client.workspace_create("w")["result"]
         pane = space["root_pane"]["pane_id"]
