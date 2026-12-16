@@ -30,9 +30,14 @@ WORKER = textwrap.dedent(
 
 RUNNER = textwrap.dedent(
     """\
-    import io, sys
+    import io, subprocess, sys, time
     sys.path.insert(0, {root!r})
     from helm.cli import _run_worker_on_pty
+    real_popen = subprocess.Popen
+    def slow_popen(*args, **kwargs):
+        time.sleep({start_delay})
+        return real_popen(*args, **kwargs)
+    subprocess.Popen = slow_popen
     _run_worker_on_pty([sys.executable, "-c", {worker!r}], ".", None, io.StringIO())
     """
 )
@@ -56,19 +61,33 @@ class PaneResizeTests(unittest.TestCase):
                     break
         return bool(re.search(pattern, "".join(seen)))
 
-    def test_resizing_the_pane_resizes_the_workers_terminal(self) -> None:
+    def start_runner(self, start_delay: float = 0.0) -> int:
         pid, pane = pty.fork()
         if pid == 0:
             os.execv(sys.executable, [
-                sys.executable, "-c", RUNNER.format(root=str(ROOT), worker=WORKER),
+                sys.executable, "-c",
+                RUNNER.format(root=str(ROOT), worker=WORKER, start_delay=start_delay),
             ])
         self.addCleanup(self.reap, pid, pane)
         set_size(pane, 24, 80)
+        return pane
+
+    def test_resizing_the_pane_resizes_the_workers_terminal(self) -> None:
+        pane = self.start_runner()
         seen: list[str] = []
         self.assertTrue(self.read_until(pane, r"SIZE 24 80", seen), "".join(seen))
 
         set_size(pane, 41, 133)
 
+        self.assertTrue(self.read_until(pane, r"SIZE 41 133", seen), "".join(seen))
+
+    def test_a_resize_while_the_worker_starts_is_not_lost(self) -> None:
+        pane = self.start_runner(start_delay=1.0)
+        time.sleep(0.5)
+
+        set_size(pane, 41, 133)
+
+        seen: list[str] = []
         self.assertTrue(self.read_until(pane, r"SIZE 41 133", seen), "".join(seen))
 
     @staticmethod
