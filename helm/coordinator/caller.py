@@ -74,6 +74,15 @@ class CallerMixin:
                 "process Helm started for it, not by a variable it can set; "
                 "refusing rather than acting as either."
             )
+        stopped = data.get("workers", {}).get(marked) or {}
+        if stopped.get("stop_requested_at") and stopped.get("status") != "running":
+            # A lead whose stop was recorded went on to create a task seconds
+            # later. The session is over by decision; nothing it still says
+            # is that decision's to act on.
+            raise SafetyError(
+                f"worker {marked} was stopped at {stopped['stop_requested_at']}; "
+                "its session is over and Helm takes no further command from it."
+            )
         if marked:
             return {"role": role_for(marked), "worker_id": marked, "evidence": "marker"}
         if proven:

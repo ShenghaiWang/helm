@@ -19,7 +19,7 @@ from typing import Any
 
 from ..errors import HelmError, SafetyError
 from ..paths import _write_private_text, _private_dir, turn_queue_lock, turns_runner_lock_held
-from ..processes import _process_parents, _scan_worker_pid
+from ..processes import _process_parents, _process_tree, _scan_worker_pid
 from ..values import _safe_text, new_id, now
 from .. import costs
 
@@ -662,33 +662,58 @@ class WorkersMixin:
             )
 
     def _terminate_process(self, pid: Any, *, grace: float | None = None) -> bool:
-        """Ask a process to exit, then insist. False when there was none.
+        """End a process and everything it started: ask, then insist.
 
-        A worker hosted in a Herdr pane has no pid Helm owns; closing its tab
-        is the adapter's job, and this reporting False is how the caller knows
-        the record was settled without a process being touched.
+        False when there was nothing to end. A worker hosted in a Herdr pane
+        has no pid Helm owns; closing its tab is the adapter's job, and this
+        reporting False is how the caller knows the record was settled
+        without a process being touched.
+
+        Signalling the runner alone is what let a stopped agent finish its
+        work and push a result: the runner died on SIGTERM without passing it
+        on, init adopted the agent, and the stop was recorded over a session
+        that carried on. So the whole tree `_process_tree` names is asked,
+        then killed, and this raises rather than return while any of it
+        still runs, because the caller writes "stopped" next.
         """
-        if not isinstance(pid, int) or pid <= 0:
+        if not isinstance(pid, int) or pid <= 1:
             return False
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
+        seen: frozenset[int] = frozenset()
+
+        def still_running() -> set[int]:
+            nonlocal seen
+            tree = _process_tree(pid, seen)
+            if tree is None:
+                return set() if self._reaped(pid) else {pid}
+            members, running = tree
+            seen = frozenset(members)
+            return running
+
+        def send(sig: int, pids: set[int]) -> None:
+            for member in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(member, sig)
+
+        alive = still_running()
+        if not alive:
             return False
+        send(signal.SIGTERM, alive)
         deadline = time.monotonic() + (
             self.STOP_GRACE_SECONDS if grace is None else max(0.0, grace)
         )
-        while time.monotonic() < deadline:
-            if self._reaped(pid):
-                return True
+        while alive and time.monotonic() < deadline:
             time.sleep(0.1)
-        with contextlib.suppress(OSError, ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-        # Give the kill a moment to land so the record is not written while
-        # the process is still visibly alive.
-        for _ in range(20):
-            if self._reaped(pid):
-                break
+            alive = still_running()
+        deadline = time.monotonic() + 2.0
+        while alive and time.monotonic() < deadline:
+            send(signal.SIGKILL, alive)
             time.sleep(0.05)
+            alive = still_running()
+        if alive:
+            raise HelmError(
+                f"could not stop pid(s) {sorted(alive)} started for pid {pid}; "
+                "they survived SIGKILL, so the stop is not recorded."
+            )
         return True
 
     @staticmethod
