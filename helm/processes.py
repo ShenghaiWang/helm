@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -80,3 +82,116 @@ def _scan_worker_pid(worker_id: str, state_dir: Path) -> int | None:
             continue
         return int(pid_text)
     return None
+
+
+@dataclass(frozen=True)
+class ProcessRow:
+    pid: int
+    ppid: int
+    cpu_seconds: float
+    elapsed_seconds: float
+    command: str
+
+
+@dataclass(frozen=True)
+class BusyChild:
+    command: str
+    running_seconds: float
+
+
+def _clock_seconds(text: str) -> float | None:
+    """`[dd-][hh:]mm:ss[.ff]`, the shape both macOS and procps print."""
+    days, _, clock = text.rpartition("-")
+    try:
+        total = 0.0
+        for part in clock.split(":"):
+            total = total * 60 + float(part)
+        return total + (float(days) * 86400 if days else 0.0)
+    except ValueError:
+        return None
+
+
+def _linux_cpu_seconds(pid: int) -> float | None:
+    # procps prints cpu time in whole seconds, too coarse to see a one-second
+    # sample move; /proc has it in clock ticks.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rindex(")") + 2 :].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+
+def process_table() -> dict[int, ProcessRow]:
+    """Every process, or {} when the table cannot be read."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,time=,etime=,comm="],
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    linux = Path("/proc/self/stat").exists()
+    rows: dict[int, ProcessRow] = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 4)
+        if len(fields) < 5 or not (fields[0].isdigit() and fields[1].isdigit()):
+            continue
+        pid = int(fields[0])
+        cpu = (_linux_cpu_seconds(pid) if linux else None) or _clock_seconds(fields[2])
+        elapsed = _clock_seconds(fields[3])
+        if cpu is None or elapsed is None:
+            continue
+        rows[pid] = ProcessRow(pid, int(fields[1]), cpu, elapsed, Path(fields[4].strip()).name)
+    return rows
+
+
+def busy_child(
+    root: int,
+    before: dict[int, ProcessRow],
+    after: dict[int, ProcessRow],
+    *,
+    window_seconds: float,
+    settle_seconds: float,
+    min_share: float,
+    session_depth: int = 0,
+) -> BusyChild | None:
+    """The busiest command below `root` using CPU between two table samples.
+
+    The session is the process `session_depth` levels below `root`: the root
+    itself for an agent or a runner that is one, its children for a turns
+    runner, which starts a fresh agent every turn. A process counts only
+    when it started `settle_seconds` or more after its session, because what
+    starts with a session -- the agent under a wrapper, its MCP servers --
+    is the session, and an agent idling at a prompt still ticks. It must
+    also have used `min_share` of a core across the window: a timer wakeup
+    is not work.
+    """
+    if root not in after:
+        return None
+    children: dict[int, list[int]] = {}
+    for row in after.values():
+        children.setdefault(row.ppid, []).append(row.pid)
+    sessions = [root]
+    for _ in range(session_depth):
+        sessions = [child for pid in sessions for child in children.get(pid, [])]
+    busiest: tuple[float, ProcessRow] | None = None
+    for session in sessions:
+        settled = after[session].elapsed_seconds - settle_seconds
+        pending = list(children.get(session, []))
+        while pending:
+            pid = pending.pop()
+            pending.extend(children.get(pid, []))
+            row, earlier = after[pid], before.get(pid)
+            if earlier is None or row.elapsed_seconds > settled:
+                continue
+            burned = row.cpu_seconds - earlier.cpu_seconds
+            if burned >= min_share * window_seconds and (busiest is None or burned > busiest[0]):
+                busiest = (burned, row)
+    if busiest is None:
+        return None
+    return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)

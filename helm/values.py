@@ -819,6 +819,10 @@ HEALTHY_WORKER_VERDICTS = frozenset(
         # one line per lead, forever, about nothing. `runner-stopped` is the
         # neighbouring state that IS a fault and is deliberately not here.
         "between-turns",
+        # Silent, but a command it started is burning CPU: an agent waiting
+        # on its own long test run. It turns into `stalled` past
+        # `BUSY_CEILING_SECONDS` or once the tree goes idle.
+        "busy",
         # A lead idle on the commander's own decision -- an open gate, an
         # unspent pair, an unanswered request or question. The decision is
         # listed as itself; the lead waiting on it is not a stall.
