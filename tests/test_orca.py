@@ -234,6 +234,8 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
                 self.client.pane_split(lead, "right", "/tmp")
         open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
         self.assertEqual(open_terminals, [lead])
+        touched = {c[1] for c in self.calls() if lead in c and c[:2] != ["terminal", "create"]}
+        self.assertEqual(touched, {"show"})
 
     def test_a_terminal_helm_cannot_write_down_is_closed_not_orphaned(self) -> None:
         lead = self.client.workspace_create("w")["result"]["root_pane"]["pane_id"]
@@ -244,6 +246,8 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
             self.client.pane_split(lead, "right", "/tmp")
         open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
         self.assertEqual(open_terminals, [lead])
+        touched = {c[1] for c in self.calls() if lead in c and c[:2] != ["terminal", "create"]}
+        self.assertEqual(touched, {"show"})
 
     def test_no_call_can_take_focus_or_reach_beyond_one_terminal(self) -> None:
         space = self.client.workspace_create("w")["result"]
@@ -590,6 +594,9 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         self.assertNotEqual(terminals[a["pane_id"]]["tab"], terminals[b["pane_id"]]["tab"])
         self.assertTrue(any("--config" in sent for sent in terminals[b["pane_id"]]["sent"]))
         self.assertTrue(terminals[b["pane_id"]]["title"].startswith("author"), terminals[b["pane_id"]]["title"])
+        self.assertEqual(terminals[b["pane_id"]]["worktree"], terminals[a["pane_id"]]["worktree"])
+        # A split resizes the pane it splits, under a TUI already drawn there.
+        self.assertFalse(any(c[:2] == ["terminal", "split"] for c in self.calls()), self.calls())
 
     def test_an_unreachable_orca_launches_through_the_process_launcher(self) -> None:
         root = self.repo("orca-down")
