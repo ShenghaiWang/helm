@@ -138,6 +138,35 @@ class OutputsReviewTests(HelmTestCase):
         self.assertEqual(second, HerdrAdapter._outputs_fingerprint(reviewer["review_outputs"]))
 
 
+    def test_more_outputs_than_one_review_can_pin_are_refused(self) -> None:
+        task, _author = self._read_only_task("toomany")
+        for index in range(4):
+            (self._out(task) / f"part-{index}.md").write_text(str(index), encoding="utf-8")
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        with mock.patch.object(HerdrAdapter, "_OUTPUTS_LIMIT", 3), \
+             mock.patch.object(adapter, "launch_task") as launch, \
+             self.assertRaisesRegex(HelmError, r"4 output files, more than the 3"):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1)
+        launch.assert_not_called()
+
+    def test_an_unreadable_output_is_refused_rather_than_left_out(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-0 file")
+        task, _author = self._read_only_task("unreadable")
+        (self._out(task) / "real.md").write_text("ok", encoding="utf-8")
+        locked = self._out(task) / "locked.md"
+        locked.write_text("hidden", encoding="utf-8")
+        locked.chmod(0)
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        try:
+            with mock.patch.object(adapter, "launch_task") as launch, \
+                 self.assertRaisesRegex(HelmError, r"locked\.md cannot be read"):
+                adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1)
+        finally:
+            locked.chmod(0o600)
+        launch.assert_not_called()
+
+
 class SameModelReviewTests(HelmTestCase):
     def _committed_task(self, name: str, model: str) -> dict:
         root = self.repo(name)
@@ -167,6 +196,16 @@ class SameModelReviewTests(HelmTestCase):
             data["projects"]["pinnedmodel"]["model"] = "claude-opus-5-5"
         adapter = HerdrAdapter(self.coordinator, FakeHerdr())
         with mock.patch.object(adapter, "launch_task") as launch, \
+             self.assertRaisesRegex(HelmError, r"author ran on that model"):
+            adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1)
+        launch.assert_not_called()
+
+    def test_a_reviewer_whose_own_command_selects_the_authors_model_is_refused(self) -> None:
+        task = self._committed_task("bakedmodel", "claude-opus-5-5")
+        adapter = HerdrAdapter(self.coordinator, FakeHerdr())
+        baked = {**_PICK, "agent": "baked", "command": ["reviewer", "--model", "Claude-Opus-5-5"]}
+        with mock.patch.object(adapter, "launch_task") as launch, \
+             mock.patch.object(self.coordinator, "pick_reviewer_agent", return_value=baked), \
              self.assertRaisesRegex(HelmError, r"author ran on that model"):
             adapter.run_review_cycle(task["id"], rounds=1, timeout=0.1)
         launch.assert_not_called()

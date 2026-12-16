@@ -2164,8 +2164,12 @@ class HerdrAdapter:
                 "it first. A project with a task lead already runs this loop -- driving it "
                 "from the coordinator as well starts a second one."
             )
-        choice = self.coordinator.pick_reviewer_agent(
-            author.get("agent_id"), explicit=reviewer_agent, model=reviewer_model
+        author_model = self._worker_model(author, task)
+        choice = self._independent_reviewer(
+            author_model,
+            self.coordinator.pick_reviewer_agent(
+                author.get("agent_id"), explicit=reviewer_agent, model=reviewer_model
+            ),
         )
         history: list[dict[str, Any]] = []
         reviewer_worker: dict[str, Any] | None = None
@@ -2500,14 +2504,17 @@ class HerdrAdapter:
                         with contextlib.suppress(HelmError, OSError):
                             self.coordinator.stop_worker(reviewer_worker["id"])
                         with contextlib.suppress(HelmError):
-                            choice = self.coordinator.pick_reviewer_agent(
-                                author.get("agent_id"),
-                                explicit=reviewer_agent,
-                                model=reviewer_model,
-                                exclude=(
-                                    None
-                                    if reviewer_agent
-                                    else ([previous] if previous else None)
+                            choice = self._independent_reviewer(
+                                author_model,
+                                self.coordinator.pick_reviewer_agent(
+                                    author.get("agent_id"),
+                                    explicit=reviewer_agent,
+                                    model=reviewer_model,
+                                    exclude=(
+                                        None
+                                        if reviewer_agent
+                                        else ([previous] if previous else None)
+                                    ),
                                 ),
                             )
                         reviewer_worker = None
@@ -4262,15 +4269,47 @@ class HerdrAdapter:
             for path in sorted(output_dir.rglob("*")):
                 with contextlib.suppress(OSError):
                     admit(path, output_dir)
+        if len(found) > self._OUTPUTS_LIMIT:
+            raise HelmError(
+                f"refusing to review read-only task {task['id']}: it has {len(found)} output "
+                f"files, more than the {self._OUTPUTS_LIMIT} one review can pin. Have it "
+                "report the files that are its deliverable and clear the rest."
+            )
         files = []
         for key in sorted(found):
-            with contextlib.suppress(OSError):
-                digest = hashlib.sha256()
+            digest = hashlib.sha256()
+            try:
                 with found[key].open("rb") as handle:
                     for chunk in iter(lambda: handle.read(1 << 20), b""):
                         digest.update(chunk)
-                files.append({"path": key, "sha256": digest.hexdigest()})
+            except OSError as exc:
+                # Dropped silently, it would leave the review approving a set
+                # that is not what the task produced.
+                raise HelmError(
+                    f"refusing to review read-only task {task['id']}: output {key} cannot "
+                    f"be read ({exc.strerror or exc})"
+                ) from exc
+            files.append({"path": key, "sha256": digest.hexdigest()})
         return files
+
+    def _independent_reviewer(
+        self, author_model: str | None, choice: dict[str, Any]
+    ) -> dict[str, Any]:
+        """`choice`, once a model its own command selects is not the author's.
+
+        A configured profile can put `--model` in its argv, where no
+        `--reviewer-model`, pin or default ever sees it.
+        """
+        command = choice.get("command")
+        if not command:
+            with contextlib.suppress(HelmError):
+                command = self.coordinator._profile_for_agent_id(
+                    self.coordinator._load_agent_profiles(), choice["agent"], interactive=True
+                ).get("command")
+        self.coordinator.refuse_same_model_review(
+            author_model, runtimes.model_in_command(command or [])
+        )
+        return choice
 
     @staticmethod
     def _worker_model(worker: dict[str, Any], task: dict[str, Any]) -> str | None:
@@ -4303,6 +4342,8 @@ class HerdrAdapter:
 
     #: Files named in a brief; the fingerprint still covers every one.
     _OUTPUTS_LISTED = 40
+    #: Files one outputs review pins and records on its reviewer task.
+    _OUTPUTS_LIMIT = 500
 
     @staticmethod
     def _outputs_review_instructions(
