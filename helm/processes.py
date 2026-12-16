@@ -122,8 +122,9 @@ def _linux_cpu_seconds(pid: int) -> float | None:
         return None
 
 
-def process_tree(root: int) -> dict[int, ProcessRow]:
-    """`root` and every process below it, or {} when root is gone or unreadable."""
+
+def process_table() -> dict[int, ProcessRow]:
+    """Every process, or {} when the table cannot be read."""
     try:
         listing = subprocess.run(
             ["ps", "-Ao", "pid=,ppid=,time=,etime=,comm="],
@@ -134,36 +135,19 @@ def process_tree(root: int) -> dict[int, ProcessRow]:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
+    linux = Path("/proc/self/stat").exists()
     rows: dict[int, ProcessRow] = {}
     for line in listing.splitlines():
         fields = line.split(None, 4)
         if len(fields) < 5 or not (fields[0].isdigit() and fields[1].isdigit()):
             continue
-        cpu, elapsed = _clock_seconds(fields[2]), _clock_seconds(fields[3])
+        pid = int(fields[0])
+        cpu = (_linux_cpu_seconds(pid) if linux else None) or _clock_seconds(fields[2])
+        elapsed = _clock_seconds(fields[3])
         if cpu is None or elapsed is None:
             continue
-        pid = int(fields[0])
         rows[pid] = ProcessRow(pid, int(fields[1]), cpu, elapsed, Path(fields[4].strip()).name)
-    if root not in rows:
-        return {}
-    children: dict[int, list[int]] = {}
-    for row in rows.values():
-        children.setdefault(row.ppid, []).append(row.pid)
-    linux = Path("/proc/self/stat").exists()
-    tree: dict[int, ProcessRow] = {}
-    pending = [root]
-    while pending:
-        pid = pending.pop()
-        if pid in tree:
-            continue
-        row = rows[pid]
-        if linux:
-            precise = _linux_cpu_seconds(pid)
-            if precise is not None:
-                row = ProcessRow(row.pid, row.ppid, precise, row.elapsed_seconds, row.command)
-        tree[pid] = row
-        pending.extend(children.get(pid, []))
-    return tree
+    return rows
 
 
 def busy_child(
@@ -171,29 +155,43 @@ def busy_child(
     before: dict[int, ProcessRow],
     after: dict[int, ProcessRow],
     *,
+    window_seconds: float,
     settle_seconds: float,
+    min_share: float,
+    session_depth: int = 0,
 ) -> BusyChild | None:
-    """The busiest process below `root` that burned CPU between two samples.
+    """The busiest command below `root` using CPU between two table samples.
 
-    Only a process started `settle_seconds` or more after `root` counts. What
-    starts with a session -- the agent under a wrapper shell, its MCP servers
-    -- is the session itself, and an agent idling at a prompt still ticks.
-    A command it launched later and that is using CPU is the agent waiting
-    on its own tool, which is work, not a stall.
+    The session is the process `session_depth` levels below `root`: the root
+    itself for an agent or a runner that is one, its children for a turns
+    runner, which starts a fresh agent every turn. A process counts only
+    when it started `settle_seconds` or more after its session, because what
+    starts with a session -- the agent under a wrapper, its MCP servers --
+    is the session, and an agent idling at a prompt still ticks. It must
+    also have used `min_share` of a core across the window: a timer wakeup
+    is not work.
     """
-    top = after.get(root)
-    if top is None:
+    if root not in after:
         return None
+    children: dict[int, list[int]] = {}
+    for row in after.values():
+        children.setdefault(row.ppid, []).append(row.pid)
+    sessions = [root]
+    for _ in range(session_depth):
+        sessions = [child for pid in sessions for child in children.get(pid, [])]
     busiest: tuple[float, ProcessRow] | None = None
-    for pid, row in after.items():
-        earlier = before.get(pid)
-        if pid == root or earlier is None:
-            continue
-        if row.elapsed_seconds > top.elapsed_seconds - settle_seconds:
-            continue
-        burned = row.cpu_seconds - earlier.cpu_seconds
-        if burned > 0 and (busiest is None or burned > busiest[0]):
-            busiest = (burned, row)
+    for session in sessions:
+        settled = after[session].elapsed_seconds - settle_seconds
+        pending = list(children.get(session, []))
+        while pending:
+            pid = pending.pop()
+            pending.extend(children.get(pid, []))
+            row, earlier = after[pid], before.get(pid)
+            if earlier is None or row.elapsed_seconds > settled:
+                continue
+            burned = row.cpu_seconds - earlier.cpu_seconds
+            if burned >= min_share * window_seconds and (busiest is None or burned > busiest[0]):
+                busiest = (burned, row)
     if busiest is None:
         return None
     return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)

@@ -18,6 +18,7 @@ from typing import Any, Callable
 from ..discovery import _discovery_settings
 from ..errors import HelmError, SafetyError
 from ..paths import canonical
+from ..processes import BusyChild, ProcessRow, busy_child, process_table
 from ..values import _dt_now, _parse_iso, _safe_text, now, project_glyph
 
 
@@ -167,6 +168,65 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
     #: something downstream.
     STARTUP_GRACE_SECONDS = 180.0
 
+    #: How long a silent worker whose own command is burning CPU is called
+    #: busy before it is called stalled anyway. A full browser test run is
+    #: about thirty-five minutes of saying nothing; a test that hangs while
+    #: spinning is a fault the tree alone cannot tell from progress.
+    BUSY_CEILING_SECONDS = 90 * 60.0
+
+    #: A process below the worker's session counts as its tool only when it
+    #: started this long after the session; see `busy_child`.
+    BUSY_SETTLE_SECONDS = 60.0
+
+    #: The share of one core a tool must use across the sample to count. A
+    #: timer wakeup in an idle process is a few milliseconds.
+    BUSY_CPU_SHARE = 0.2
+
+    #: The window between the two samples of the process table.
+    BUSY_SAMPLE_SECONDS = 1.0
+
+    def _busy_child(
+        self, worker: dict[str, Any], samples: dict[str, Any]
+    ) -> BusyChild | None:
+        """The command a silent worker is waiting on, if it is using CPU.
+
+        Silence from an agent blocked on its own long test run is
+        indistinguishable from death by output alone, and every one was
+        raised as stalled and cleared by hand after a look at `ps`. The
+        process table is the look at `ps`, taken by Helm. Read-only: nothing
+        here signals anything.
+
+        `samples` is shared across one health pass, so the table is read
+        twice and the window slept once however many workers are silent,
+        and not at all when no silent worker has a child.
+        """
+        root = self._runner_pid(worker)
+        if not isinstance(root, int) or root <= 0:
+            return None
+        if "before" not in samples:
+            samples["before"] = process_table()
+        before: dict[int, ProcessRow] = samples["before"]
+        if not any(row.ppid == root for row in before.values()):
+            return None
+        if "after" not in samples:
+            started = time.monotonic()
+            time.sleep(self.BUSY_SAMPLE_SECONDS)
+            samples["after"] = process_table()
+            samples["window"] = max(time.monotonic() - started, self.BUSY_SAMPLE_SECONDS)
+        return busy_child(
+            root,
+            before,
+            samples["after"],
+            window_seconds=samples["window"],
+            settle_seconds=self.BUSY_SETTLE_SECONDS,
+            min_share=self.BUSY_CPU_SHARE,
+            session_depth=1 if worker.get("execution_mode") == "turns" else 0,
+        )
+
+    @staticmethod
+    def _span(seconds: float) -> str:
+        return f"{int(seconds // 60)}m" if seconds >= 60 else f"{int(seconds)}s"
+
     def worker_health(
         self,
         *,
@@ -196,6 +256,7 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
         threshold = self.SILENCE_SECONDS if silence_seconds is None else silence_seconds
         data = self.store.load()
         report: list[dict[str, Any]] = []
+        samples: dict[str, Any] = {}
         for worker in data.get("workers", {}).values():
             if worker.get("status") != "running":
                 continue
@@ -505,16 +566,34 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
                     output_idle is not None
                     and output_idle <= threshold * self.LIVE_SILENCE_GRACE
                 )
+                busy = (
+                    None
+                    if alive is False or (alive is True and within_grace)
+                    else self._busy_child(worker, samples)
+                )
                 if alive is True and within_grace:
                     verdict, detail = (
                         "working",
                         f"alive but silent for {int(output_idle)}s; the provider "
                         "confirms the session, so this is a long model call",
                     )
+                elif busy is not None and output_idle <= self.BUSY_CEILING_SECONDS:
+                    verdict, detail = (
+                        "busy",
+                        f"busy: running {busy.command} for {self._span(busy.running_seconds)}; "
+                        f"silent for {int(output_idle)}s while a command it started "
+                        "is using CPU",
+                    )
                 else:
                     detail = (
                         f"no protocol message and no terminal output for {int(output_idle)}s"
                     )
+                    if busy is not None:
+                        detail += (
+                            f"; it is still running {busy.command} "
+                            f"({self._span(busy.running_seconds)}) past the "
+                            f"{self._span(self.BUSY_CEILING_SECONDS)} busy ceiling"
+                        )
                     if alive is True:
                         # SAY THE PROXY, NEVER THE CONCLUSION. What was checked
                         # is the pane, and a pane outlives the process inside

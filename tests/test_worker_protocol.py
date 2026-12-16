@@ -1534,7 +1534,7 @@ class LiveButSilentWorkerTests(HelmTestCase):
         self.assertNotIn("the session is alive", entry["detail"])
 
     def _tree(self, worker, *, tool_cpu: tuple[float, float], tool_age: float = 2_100):
-        """Two samples of a worker's tree: its MCP server ticking, its tool running.
+        """Two samples of the process table: the worker's MCP server ticking, its tool running.
 
         Whatever `_busy_child` would read from `ps`, in the order it reads it.
         """
@@ -1544,23 +1544,58 @@ class LiveButSilentWorkerTests(HelmTestCase):
 
         def sample(cpu: float, server_cpu: float) -> dict:
             return {
+                1: ProcessRow(1, 0, 900.0, 90_000.0, "launchd"),
                 root: ProcessRow(root, 1, 30.0, 10_000.0, "claude"),
                 root + 1: ProcessRow(root + 1, root, server_cpu, 9_995.0, "node"),
                 root + 2: ProcessRow(root + 2, root, 0.1, tool_age, "zsh"),
                 root + 3: ProcessRow(root + 3, root + 2, cpu, tool_age, "vitest"),
             }
 
-        samples = iter([sample(tool_cpu[0], 1.0), sample(tool_cpu[1], 1.2)])
+        return self._tables([sample(tool_cpu[0], 1.0), sample(tool_cpu[1], 1.2)])
+
+    def _tables(self, tables):
         return mock.patch(
-            "helm.coordinator.health.process_tree",
-            side_effect=lambda pid: next(samples) if pid == root else {},
-            create=True,
+            "helm.coordinator.health.process_table", side_effect=iter(tables), create=True
         )
 
     def _verdict(self, worker):
-        with mock.patch.object(type(self.coordinator), "BUSY_SAMPLE_SECONDS", 0.0, create=True):
+        with mock.patch("helm.coordinator.health.time.sleep"):
             health = self.coordinator.worker_health(liveness=lambda w: True)
         return {e["worker_id"]: e for e in health}[worker["id"]]
+
+    def test_a_tool_that_only_ticks_is_not_busy(self) -> None:
+        """A timer wakeup in an idle process is milliseconds, not a test run."""
+        worker = self._paneless("ticking")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 400.02)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+
+    def test_a_turns_lead_whose_turn_agent_ticks_is_still_stalled(self) -> None:
+        """A turns runner starts a fresh agent every turn, long after itself.
+
+        That agent and the servers it brought are the session, not a tool it
+        is waiting on, however late they started under the runner.
+        """
+        from helm.processes import ProcessRow
+
+        worker = self._paneless("lead")
+        self._age(worker, 2_000)
+        data = self.coordinator.store.load()
+        data["workers"][worker["id"]]["execution_mode"] = "turns"
+        self.coordinator.store.save(data)
+        runner = worker["pid"]
+
+        def sample(agent_cpu: float, server_cpu: float) -> dict:
+            return {
+                runner: ProcessRow(runner, 1, 2.0, 20_000.0, "python3"),
+                runner + 1: ProcessRow(runner + 1, runner, agent_cpu, 1_800.0, "claude"),
+                runner + 2: ProcessRow(runner + 2, runner + 1, server_cpu, 1_795.0, "node"),
+            }
+
+        with self._tables([sample(40.0, 3.0), sample(40.5, 3.5)]):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
 
     def test_a_silent_worker_waiting_on_its_own_busy_command_is_busy_not_stalled(self) -> None:
         """A thirty-five minute test run prints nothing; that is not a stall."""
