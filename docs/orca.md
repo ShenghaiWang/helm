@@ -36,13 +36,40 @@ launches an Orca agent and never changes Orca's settings. The host interface
 it implements, and the decisions behind it, are in
 [workbench-hosts.md](workbench-hosts.md).
 
-Orca places every terminal in a folder registered in its sidebar. Each
-project gets one: its own Helm worktree folder, `state/worktrees/<project>`,
-registered with `orca repo add --kind folder` the first time a space opens
-and recorded in the ledger as Helm's. A folder already in the sidebar that
-Helm did not add is used but never recorded as Helm's. When Helm closes the
-project's space it hides the folder it registered (`orca repo hide`;
-Orca refuses `worktree rm` on a folder workspace) and shows it again
+Orca places every terminal in an entry of its Projects sidebar. Each
+project gets its own entry, beside the one Helm runs in: the project's
+repository, `projects/<id>`, registered with `orca repo add --kind git` the
+first time a space opens and recorded in the ledger as Helm's. Helm then
+turns on that entry's outside worktrees (`orca repo set
+--external-worktree-visibility show`, a per-entry override, never Orca's
+global setting), so every Helm task worktree, `state/worktrees/<id>/<task>`,
+is listed under the project with its branch, diff and changes. The space's
+report pane sits on the project's own row, and each task's terminals sit in
+that task's worktree entry. Helm lists the entry's worktrees before placing
+a terminal, because Orca notices a new Git worktree only when asked and can
+answer from an earlier look for a few seconds; it waits up to 20 seconds
+for a linked worktree an entry should list. A terminal whose worktree Orca
+still does not list lands on the project's row.
+
+Helm still creates and removes every task worktree; Orca only lists them.
+When Helm removes one at cleanup, Orca drops its entry by itself and the
+terminals in it end, so there is nothing to remove in Orca. Deleting a
+task's entry in Orca's own UI runs a real `git worktree remove` (Orca keeps
+the branch, and refuses a dirty checkout without its force option). Helm
+then reads the task's terminals as gone, places nothing there, and `helm
+task cleanup` records the checkout as already gone and still sheds its
+branch.
+
+A repository the commander already added to Orca is used as it is: never
+recorded as Helm's, never changed, hidden or written on. If it does not
+show outside worktrees, the task terminals sit on its own row.
+`orca.register_projects` (a root preference: `all`, the default, `none`, or
+project ids) leaves a project out; such a project keeps the older layout,
+one Helm folder, `state/worktrees/<project>`, registered with `orca repo add
+--kind folder`.
+
+When Helm closes a project's space it hides the entry it registered (`orca
+repo hide`; Orca has no command to remove a project) and shows it again
 (`orca repo unhide`) the next time. `HELM_ORCA_WORKTREE` pins a placement
 instead, as an Orca selector. Each terminal starts by `cd`-ing into Helm's
 own directory for it.
@@ -93,7 +120,7 @@ On each `helm pending`, Helm also writes what waits on the commander in a
 project (a worker's question or blocker, or a prompt that needs a person)
 onto that project's Orca card as a comment, moves it to `in-review` and
 marks it unread, and clears it back to `in-progress` once nothing waits.
-Only a folder Helm registered is ever written on.
+Only an entry Helm registered is ever written on.
 
 ## One host per worker
 
@@ -101,7 +128,7 @@ Each worker records its host (`presentation` on the worker and on its
 layout record), and its scrubbed environment gets `HELM_PRESENTATION` and
 `HELM_ORCA_BIN` (and `HELM_ORCA_WORKTREE` only when the commander pinned
 one), so the worker's own `helm worker message` reaches the same Orca and a
-lead's workers land in their project's folder. A session presenting through
+lead's workers land in their project's entry. A session presenting through
 one host treats another host's records as "cannot tell", never as gone, and
 does not open a second space for a project whose space lives elsewhere: that
 project's next worker starts through the process launcher. Records written

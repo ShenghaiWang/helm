@@ -11,13 +11,18 @@ terminals carry no labels, so ownership is a ledger in Helm's state
 directory: a handle and the incarnation Orca gave it when Helm created it.
 Anything not in that ledger, or whose incarnation has changed, is refused.
 
-Orca places a terminal only in a folder registered in its sidebar. Each
-project's space goes into that project's own Helm worktree folder
-(`<state>/worktrees/<project>`), registered as an Orca folder workspace and
-recorded as Helm's; on release Helm hides it (`repo hide`), because Orca
-refuses to remove a folder workspace. `HELM_ORCA_WORKTREE` overrides the
-placement. Each terminal starts by `cd`-ing into Helm's own directory for
-it. Nothing here raises or focuses a window.
+Orca places a terminal only in an entry of its sidebar. A project's space
+goes into the project's own Git repository, registered as an Orca project
+(`repo add --kind git`) with its outside worktrees shown, so each task's Helm
+worktree is listed under it and a task's terminals sit in that task's entry,
+next to its branch and changes. Helm still creates and removes those
+worktrees; Orca only lists them. A project the root leaves out of
+`orca.register_projects` gets one Helm folder instead,
+`<state>/worktrees/<project>`, registered as an Orca folder workspace. An
+entry Helm registered is recorded as Helm's and hidden on release (`repo
+hide`): Orca has no command to remove a project. `HELM_ORCA_WORKTREE`
+overrides the placement. Each terminal starts by `cd`-ing into Helm's own
+directory for it. Nothing here raises or focuses a window.
 
 A wake is an Orca orchestration message pointing at Helm's inbox, never
 typed text, and Helm's inbox stays the message of record.
@@ -52,8 +57,11 @@ VALUE_FLAGS = frozenset({"--text", "--body", "--comment", "--title", "--command"
 #: Commands that change Orca's own records. Each is allowed only on a folder
 #: Helm registered itself: see `OrcaClient._guard`.
 GUARDED_COMMANDS = frozenset({
-    ("repo", "add"), ("repo", "hide"), ("repo", "unhide"), ("worktree", "set"),
+    ("repo", "add"), ("repo", "set"), ("repo", "hide"), ("repo", "unhide"), ("worktree", "set"),
 })
+#: The one `repo set` Helm sends: list a project's outside worktrees, which is
+#: where Helm's task worktrees are. Never the browser profile.
+SHOW_WORKTREES = ["--external-worktree-visibility", "show"]
 
 #: Orca's answer for a handle it does not know, and for one whose process is
 #: gone. Both mean the recorded terminal is over.
@@ -78,6 +86,11 @@ def orca_executable() -> str | None:
     return APP_BUNDLE_BIN if os.access(APP_BUNDLE_BIN, os.X_OK) else None
 
 
+def _main_checkout(path: str) -> bool:
+    """A repository's main checkout: `.git` is a directory, not a linked worktree's file."""
+    return os.path.isdir(os.path.join(path, ".git"))
+
+
 def inside_orca() -> bool:
     """True in a terminal Orca started: Orca exports the terminal's own handle there."""
     return bool(os.environ.get("ORCA_TERMINAL_HANDLE", "").strip())
@@ -93,6 +106,7 @@ class OrcaClient:
     CALL_TIMEOUT = 30.0
     RETRY_SECONDS = 3.0
     STATUS_WAIT_MS = "200"
+    LIST_WAIT_SECONDS = 20.0
     KEY_BYTES = {"Enter": "\r", "Escape": "\x1b", "Tab": "\t", "C-c": "\x03"}
 
     def __init__(self, executable: str | None = None, state_dir: Path | None = None):
@@ -101,6 +115,9 @@ class OrcaClient:
         self._pending_text: dict[str, str] = {}
         self._reachable: bool | None = None
         self._placement: str | None = None
+        #: Project repositories this client was asked to place a space in;
+        #: the only paths `repo add --kind git` may register.
+        self._project_roots: set[str] = set()
         #: What Orca said about the last wake: its message id and, when it
         #: held the message, why.
         self.last_receipt: dict[str, Any] = {}
@@ -215,9 +232,11 @@ class OrcaClient:
         """Refuse a change to Orca's records unless it is to a folder Helm owns.
 
         `repo add` registers only an ordinary folder inside Helm's own
-        worktrees directory; `repo hide`/`unhide` and `worktree set` touch
-        only a folder the ledger says Helm registered. The ledger is read
-        without its lock because a caller may already hold it.
+        worktrees directory, or the main checkout of a project repository a
+        space was asked for; `repo set` only shows outside worktrees, and
+        `repo hide`/`unhide` and `worktree set` touch only an entry the ledger
+        says Helm registered. The ledger is read without its lock because a
+        caller may already hold it.
         """
         def value(flag: str) -> str:
             return args[args.index(flag) + 1] if flag in args[:-1] else ""
@@ -227,9 +246,15 @@ class OrcaClient:
             path = os.path.realpath(value("--path") or "/")
             if value("--kind") == "folder" and path.startswith(self._homes_root() + os.sep):
                 return
+            if value("--kind") == "git" and path in self._project_roots and _main_checkout(path):
+                return
             raise HerdrUnavailable(f"refusing to register {path!r} in Orca: not a Helm worktree folder")
         owned = [h for h in self._read_ledger().get("homes", {}).values() if h.get("owned")]
-        if command in (("repo", "hide"), ("repo", "unhide")):
+        if command == ("repo", "set"):
+            repos = {f"id:{h.get('repo_id')}" for h in owned if h.get("kind") == "git"}
+            if args[2:] == ["--repo", value("--repo"), *SHOW_WORKTREES] and value("--repo") in repos:
+                return
+        elif command in (("repo", "hide"), ("repo", "unhide")):
             if value("--repo") in {f"id:{h.get('repo_id')}" for h in owned}:
                 return
         elif value("--worktree") in {h.get("worktree") for h in owned if not h.get("hidden")}:
@@ -359,44 +384,111 @@ class OrcaClient:
                 )
         return self._placement
 
-    def _register_home(self, home: str) -> str:
-        """Register a project's Helm worktree folder in Orca; its selector.
+    def _register_home(self, home: str, kind: str = "folder") -> str:
+        """Register a project's entry in Orca; the selector of its own row.
 
-        Idempotent. A folder already in Orca's sidebar that Helm did not add is
-        used but never recorded as Helm's, so Helm never hides it or writes on
-        its card. A folder Helm added and later hid is shown again.
+        `folder`: the project's Helm worktree folder. `git`: the project's
+        repository, with its outside worktrees shown so Helm's task worktrees
+        are listed under it. Idempotent. An entry already in Orca's sidebar
+        that Helm did not add is used but never recorded as Helm's, so Helm
+        never changes, hides or writes on it. An entry Helm added and later
+        hid is shown again.
         """
         path = os.path.realpath(home)
-        if not path.startswith(self._homes_root() + os.sep):
+        if kind == "git":
+            if not _main_checkout(path):
+                raise HerdrUnavailable(f"refusing to register {path!r} in Orca: not a project repository")
+            self._project_roots.add(path)
+        elif path.startswith(self._homes_root() + os.sep):
+            Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
             raise HerdrUnavailable(f"refusing to place Orca terminals in {path!r}: not a Helm worktree folder")
-        Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
         known = self._read_ledger().get("homes", {}).get(path) or {}
         repos = (self._call(["repo", "list"]).get("result") or {}).get("repos") or []
         repo = next((r for r in repos if os.path.realpath(str(r.get("path") or "")) == path), None)
-        owned = bool(known.get("owned")) if repo is not None else True
+        # Helm's only while Orca still holds the very entry Helm added: one
+        # the commander re-added at the same path has another id.
+        owned = (
+            bool(known.get("owned")) and known.get("repo_id") == repo.get("id")
+            if repo is not None else True
+        )
         if repo is None:
-            reply = self._call(["repo", "add", "--path", path, "--kind", "folder"])
+            reply = self._call(["repo", "add", "--path", path, "--kind", kind])
             repo = (reply.get("result") or {}).get("repo") or {}
         if not repo.get("id"):
-            raise HerdrUnavailable("Orca did not return the folder it registered")
-        if owned and repo.get("hiddenAt"):
-            # Helm hid it on an earlier release; the ledger already names it
-            # Helm's, which `_guard` requires. `repo add` would not unhide it.
-            self._call(["repo", "unhide", "--repo", f"id:{repo['id']}"])
-        listed = (self._call(["worktree", "list", "--repo", f"id:{repo['id']}"]).get("result") or {})
-        worktree = next(
-            (w for w in listed.get("worktrees") or []
-             if os.path.realpath(str(w.get("path") or "")) == path),
-            None,
-        )
-        if not worktree or not worktree.get("id"):
-            raise HerdrUnavailable("Orca did not list a workspace for the folder Helm registered")
-        selector = f"id:{worktree['id']}"
+            raise HerdrUnavailable("Orca did not return the entry it registered")
         with self._ledger() as ledger:
+            # Recorded before any change to the entry, because `_guard`
+            # allows those only on an entry the ledger names Helm's.
             record = ledger["homes"].setdefault(path, {})
-            record.update({"repo_id": repo["id"], "worktree": selector, "owned": owned, "hidden": False})
+            record.update({
+                "repo_id": repo["id"], "worktree": f"id:{repo['id']}::{path}",
+                "owned": owned, "kind": kind,
+            })
+            record.setdefault("hidden", False)
             record.setdefault("mirror", "")
-        return selector
+        if owned and repo.get("hiddenAt"):
+            # Helm hid it on an earlier release. `repo add` would not unhide it.
+            self._call(["repo", "unhide", "--repo", f"id:{repo['id']}"])
+        shows = repo.get("externalWorktreeVisibility") == "show"
+        if owned and kind == "git" and not shows:
+            reply = self._call(["repo", "set", "--repo", f"id:{repo['id']}", *SHOW_WORKTREES])
+            changed = (reply.get("result") or {}).get("repo") or {}
+            shows = changed.get("externalWorktreeVisibility") == "show"
+        listed = self._listed(repo["id"])
+        if path not in listed:
+            raise HerdrUnavailable("Orca did not list a workspace for the entry Helm registered")
+        with self._ledger() as ledger:
+            ledger["homes"][path].update({
+                "worktree": listed[path], "hidden": False, "shows_worktrees": kind == "git" and shows,
+            })
+        return listed[path]
+
+    def _listed(self, repo_id: str) -> dict[str, str]:
+        """Each workspace Orca lists for an entry, by real path, as a selector.
+
+        Listing is also what makes Orca notice a Git worktree added since it
+        last looked: a terminal placed before the listing is refused.
+        """
+        listed = (self._call(["worktree", "list", "--repo", f"id:{repo_id}"]).get("result") or {})
+        return {
+            os.path.realpath(str(w.get("path"))): f"id:{w['id']}"
+            for w in listed.get("worktrees") or []
+            if w.get("path") and w.get("id")
+        }
+
+    def _placement_for(self, home: str | None, cwd: str | None, fallback: str) -> str:
+        """Where a terminal working in `cwd` goes: its task's own worktree entry.
+
+        Only under a project repository entry, and only when Orca lists that
+        worktree; otherwise the project's own row. A task worktree Orca or the
+        commander removed is simply not listed, so its next terminal lands on
+        the project row instead of failing.
+        """
+        record = self._read_ledger().get("homes", {}).get(home or "") or {}
+        if record.get("kind") != "git" or not cwd:
+            return fallback
+        own = record.get("worktree") or fallback
+        path = os.path.realpath(cwd)
+        # Orca can answer from an earlier look for a few seconds after a
+        # worktree appears, so a linked worktree it should list is waited for.
+        expected = record.get("shows_worktrees") and os.path.isfile(os.path.join(path, ".git"))
+        deadline = time.monotonic() + (self.LIST_WAIT_SECONDS if expected else 0)
+        while True:
+            try:
+                listed = self._listed(str(record["repo_id"]))
+            except HerdrUnavailable:
+                return own
+            if path in listed:
+                return listed[path]
+            if time.monotonic() >= deadline:
+                if expected:
+                    # Orca is not listing this entry's worktrees after all;
+                    # wait no more for this space, which re-registers next time.
+                    with self._ledger() as ledger:
+                        ledger["homes"][home]["shows_worktrees"] = False
+                return own
+            time.sleep(0.5)
 
     def _release_home(self, home: str | None) -> None:
         """Hide a folder Helm registered once no Helm terminal is left in it."""
@@ -409,6 +501,8 @@ class OrcaClient:
             )
         if busy or not record.get("owned") or record.get("hidden"):
             return
+        # Hiding a project hides its task worktrees with it; Orca drops a
+        # task's entry by itself once Helm removes the worktree.
         sender = self._read_ledger().get("sender") or {}
         if sender.get("home") == home:
             self._close_sender()
@@ -480,16 +574,19 @@ class OrcaClient:
             raise
 
     def workspace_create(
-        self, label: str, cwd: str | None = None, home: str | None = None
+        self, label: str, cwd: str | None = None, home: str | None = None, kind: str = "folder"
     ) -> dict[str, Any]:
-        """A project's space: in `home`, the project's Helm worktree folder.
+        """A project's space: in `home`, the project's own Orca entry.
 
-        `HELM_ORCA_WORKTREE` still wins, and without a home the space goes to
-        the workspace of the Orca terminal Helm runs in.
+        `kind` is `git` for the project's repository and `folder` for its
+        Helm worktree folder; the space's first terminal (the report pane)
+        sits on that entry's own row. `HELM_ORCA_WORKTREE` still wins, and
+        without a home the space goes to the workspace of the Orca terminal
+        Helm runs in.
         """
         explicit = os.environ.get("HELM_ORCA_WORKTREE", "").strip()
         if home and not explicit:
-            placement, home = self._register_home(home), os.path.realpath(home)
+            placement, home = self._register_home(home, kind), os.path.realpath(home)
         else:
             placement, home = self._worktree(), None
         workspace_id, tab_id = self._mint("ow"), self._mint("ot")
@@ -517,7 +614,10 @@ class OrcaClient:
         tab_id = self._mint("ot")
         pane = self._create(
             workspace=workspace_id, tab=tab_id, label=label, cwd=cwd,
-            placement=entry.get("placement") or self._worktree(), home=entry.get("home"),
+            placement=self._placement_for(
+                entry.get("home"), cwd, entry.get("placement") or self._worktree()
+            ),
+            home=entry.get("home"),
         )
         return {
             "result": {
@@ -532,7 +632,10 @@ class OrcaClient:
         self._live(pane_id)
         pane = self._create(
             workspace=entry["workspace"], tab=entry["tab"], label=Path(cwd).name or "helm", cwd=cwd,
-            placement=entry.get("placement") or self._worktree(), home=entry.get("home"),
+            placement=self._placement_for(
+                entry.get("home"), cwd, entry.get("placement") or self._worktree()
+            ),
+            home=entry.get("home"),
         )
         return {"result": {"pane": {"pane_id": pane}}}
 
@@ -604,7 +707,9 @@ class OrcaClient:
                     return str(sender["handle"])
             except HerdrNotFound:
                 pass
-        placement = near.get("placement") or self._worktree()
+        # The project's own row, never a task's entry, which can be removed.
+        home = self._read_ledger().get("homes", {}).get(near.get("home") or "") or {}
+        placement = home.get("worktree") or near.get("placement") or self._worktree()
         reply = self._call([
             "terminal", "create", "--worktree", placement, "--title", "Helm sender",
             "--command", self._cd(near.get("home")),

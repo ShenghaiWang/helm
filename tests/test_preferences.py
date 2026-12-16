@@ -151,6 +151,28 @@ class PreferenceSchemaTests(HelmTestCase):
                 with self.assertRaisesRegex(preferences.PreferencesError, pattern):
                     self._load(document)
 
+    def test_orca_project_entries_default_to_every_project_and_narrow_by_id(self) -> None:
+        self.assertTrue(preferences.EMPTY.registers_orca_project("any"))
+        chosen = self._load({"version": 1, "orca": {"register_projects": ["web", "api"]}})
+        self.assertEqual(
+            [chosen.registers_orca_project(p) for p in ("web", "api", "docs")], [True, True, False]
+        )
+        self.assertFalse(
+            self._load({"version": 1, "orca": {"register_projects": ["none"]}}).registers_orca_project("web")
+        )
+        self.assertTrue(
+            self._load({"version": 1, "orca": {"register_projects": ["all"]}}).registers_orca_project("web")
+        )
+        for document, pattern in (
+            ({"version": 1, "orca": {"register_projects": ["all", "web"]}}, r"stands alone"),
+            ({"version": 1, "orca": {"register_projects": ["../x"]}}, r"project ids"),
+            ({"version": 1, "orca": {"register_projects": []}}, r"at least one"),
+            ({"version": 1, "orca": {"settings": True}}, r"unknown preference field"),
+        ):
+            with self.subTest(document=document):
+                with self.assertRaisesRegex(preferences.PreferencesError, pattern):
+                    self._load(document)
+
     def test_an_oversized_or_unparseable_file_is_refused_before_it_is_believed(self) -> None:
         path = Path(self.temp.name) / "big.json"
         path.write_text("x" * (preferences.MAX_BYTES + 1))
@@ -180,6 +202,7 @@ class PreferenceSchemaTests(HelmTestCase):
                 "review.skill_set",
                 "effort.default",
                 "effort.runtimes.<runtime>",
+                "orca.register_projects",
             },
         )
         for family in runtimes.model_family_ids():

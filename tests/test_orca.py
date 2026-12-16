@@ -5,10 +5,12 @@ terminals in a JSON file, so no real Orca terminal is ever touched.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -109,15 +111,31 @@ FAKE_ORCA = textwrap.dedent(
             if r["path"] == path:
                 reply({{"repo": r}})
         rid = "repo_%d" % (len(repos) + 1)
-        repos[rid] = {{"id": rid, "path": path, "kind": opt("--kind"), "hiddenAt": None}}
+        repos[rid] = {{"id": rid, "path": path, "kind": opt("--kind"), "hiddenAt": None,
+                       "externalWorktreeVisibility": "hide"}}
         reply({{"repo": repos[rid]}})
     if cmd in (("repo", "hide"), ("repo", "unhide")):
         r = repos[opt("--repo")[3:]]
         r["hiddenAt"] = 1 if cmd[1] == "hide" else None
         reply({{"repo": r}})
-    if cmd == ("worktree", "list"):
+    if cmd == ("repo", "set"):
         r = repos[opt("--repo")[3:]]
-        reply({{"worktrees": [{{"id": r["id"] + "::" + r["path"], "path": r["path"]}}]}})
+        r["externalWorktreeVisibility"] = opt("--external-worktree-visibility")
+        reply({{"repo": r}})
+    if cmd == ("worktree", "list"):
+        # As Orca 1.4.311: a Git project lists the worktrees Git knows only
+        # when its outside worktrees are shown; otherwise just its own row.
+        r = repos[opt("--repo")[3:]]
+        paths = [r["path"]]
+        # Orca can answer from an earlier look for a few seconds.
+        stale = int(os.environ.get("FAKE_ORCA_STALE_LISTS") or 0)
+        state["lists"] = state.get("lists", 0) + 1
+        if r["kind"] == "git" and r.get("externalWorktreeVisibility") == "show" and state["lists"] > stale:
+            import subprocess
+            porcelain = subprocess.run(["git", "-C", r["path"], "worktree", "list", "--porcelain"],
+                                       capture_output=True, text=True).stdout
+            paths = [line[9:] for line in porcelain.splitlines() if line.startswith("worktree ")]
+        reply({{"worktrees": [{{"id": r["id"] + "::" + p, "path": p}} for p in paths]}})
     if cmd == ("worktree", "set"):
         cards = state.setdefault("cards", {{}})
         cards[opt("--worktree")] = {{"comment": opt("--comment"), "status": opt("--workspace-status"),
@@ -594,7 +612,12 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         self.assertNotEqual(terminals[a["pane_id"]]["tab"], terminals[b["pane_id"]]["tab"])
         self.assertTrue(any("--config" in sent for sent in terminals[b["pane_id"]]["sent"]))
         self.assertTrue(terminals[b["pane_id"]]["title"].startswith("author"), terminals[b["pane_id"]]["title"])
-        self.assertEqual(terminals[b["pane_id"]]["worktree"], terminals[a["pane_id"]]["worktree"])
+        # Each task's terminal sits in its own task's worktree entry.
+        for worker, layout in ((first, a), (second, b)):
+            self.assertTrue(
+                terminals[layout["pane_id"]]["worktree"].endswith("::" + os.path.realpath(worker["workspace"])),
+                terminals[layout["pane_id"]]["worktree"],
+            )
         # A split resizes the pane it splits, under a TUI already drawn there.
         self.assertFalse(any(c[:2] == ["terminal", "split"] for c in self.calls()), self.calls())
 
@@ -709,6 +732,205 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         adapter.mirror_attention()
         [card] = self.orca_state()["cards"].values()
         self.assertEqual((card["comment"], card["unread"]), ("", False))
+
+
+class OrcaProjectEntryTests(FakeOrcaMixin, HelmTestCase):
+    """Each project is its own Orca entry and each task sits in its worktree's entry."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.exe = self.install_fake_orca(Path(self.temp.name))
+        env = mock.patch.dict(os.environ, {
+            "FAKE_ORCA_DB": str(self.db), "HELM_PRESENTATION": "orca", "FAKE_ORCA_DOWN": "",
+            "ORCA_WORKTREE_ID": "repo::/work/space", "ORCA_TERMINAL_HANDLE": "term_caller",
+            "HELM_ORCA_WORKTREE": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def adapter(self) -> HerdrAdapter:
+        return HerdrAdapter(self.coordinator, OrcaClient(self.exe))
+
+    def launch(self, adapter: HerdrAdapter, project_id: str, brief: str) -> tuple[dict, dict]:
+        task = self.coordinator.create_task(project_id, brief)
+        worker = adapter.launch_task(task["id"], [sys.executable, "-c", ""], wait=False)
+        layout = self.coordinator.store.load()["integrations"]["herdr"]["workers"][worker["id"]]
+        return worker, layout
+
+    def space(self, project_id: str) -> dict:
+        return self.coordinator.store.load()["integrations"]["herdr"]["projects"][project_id]
+
+    def placed(self, pane: str) -> str:
+        return self.orca_state()["terminals"][pane]["worktree"]
+
+    def set_terminal(self, handle: str, **fields: object) -> None:
+        state = self.orca_state()
+        state["terminals"][handle].update(fields)
+        self.db.write_text(json.dumps(state))
+
+    def test_a_project_is_its_own_entry_and_a_task_sits_in_its_worktree(self) -> None:
+        root = self.repo("entries")
+        project = self.coordinator.register_project("Entries", str(root), project_id="entries")
+        adapter = self.adapter()
+        worker, layout = self.launch(adapter, project["id"], "first")
+        [repo] = self.orca_state()["repos"].values()
+        real = os.path.realpath(root)
+        self.assertEqual((repo["path"], repo["kind"]), (real, "git"))
+        self.assertEqual(repo["externalWorktreeVisibility"], "show")
+        self.assertEqual(self.placed(self.space("entries")["overview_pane_id"]), f"id:{repo['id']}::{real}")
+        self.assertEqual(
+            self.placed(layout["pane_id"]), f"id:{repo['id']}::{os.path.realpath(worker['workspace'])}"
+        )
+        # A second task gets its own entry; nothing is registered twice.
+        other, other_layout = self.launch(adapter, project["id"], "second")
+        self.assertEqual(
+            self.placed(other_layout["pane_id"]), f"id:{repo['id']}::{os.path.realpath(other['workspace'])}"
+        )
+        self.assertEqual(sum(c[:2] == ["repo", "add"] for c in self.calls()), 1)
+        self.assertFalse(any(c[:2] in (["worktree", "create"], ["worktree", "rm"]) for c in self.calls()))
+
+    def test_a_task_worktree_orca_lists_late_is_waited_for(self) -> None:
+        root = self.repo("late")
+        project = self.coordinator.register_project("Late", str(root), project_id="late")
+        with mock.patch.dict(os.environ, {"FAKE_ORCA_STALE_LISTS": "3"}):
+            worker, layout = self.launch(self.adapter(), project["id"], "listed late")
+        self.assertEqual(self.placed(layout["pane_id"]), f"id:repo_1::{os.path.realpath(worker['workspace'])}")
+
+    def test_an_entry_the_commander_re_added_at_the_same_path_is_theirs(self) -> None:
+        root = self.repo("readded")
+        project = self.coordinator.register_project("Readded", str(root), project_id="readded")
+        adapter = self.adapter()
+        self.launch(adapter, project["id"], "first")
+        adapter.client.workspace_close(self.space("readded")["workspace_id"])
+        state = self.orca_state()
+        del state["repos"]["repo_1"]
+        state["repos"]["repo_user"] = {"id": "repo_user", "path": os.path.realpath(root), "kind": "git",
+                                       "hiddenAt": None, "externalWorktreeVisibility": "hide"}
+        self.db.write_text(json.dumps(state))
+        before = len(self.calls())
+        self.launch(adapter, project["id"], "second")
+        adapter.client.workspace_close(self.space("readded")["workspace_id"])
+        changed = [c for c in self.calls()[before:]
+                   if c[:2] in (["repo", "set"], ["repo", "hide"], ["repo", "unhide"], ["worktree", "set"])]
+        self.assertEqual(changed, [])
+        self.assertIsNone(self.orca_state()["repos"]["repo_user"]["hiddenAt"])
+
+    def test_an_entry_that_stops_listing_worktrees_is_waited_on_once(self) -> None:
+        root = self.repo("unlisted")
+        project = self.coordinator.register_project("Unlisted", str(root), project_id="unlisted")
+        adapter = self.adapter()
+        adapter.client.LIST_WAIT_SECONDS = 1.0
+        self.launch(adapter, project["id"], "listed")
+        state = self.orca_state()
+        state["repos"]["repo_1"]["externalWorktreeVisibility"] = "hide"
+        self.db.write_text(json.dumps(state))
+        lists = lambda: sum(c[:2] == ["worktree", "list"] for c in self.calls())
+        before = lists()
+        _, first = self.launch(adapter, project["id"], "waits once")
+        waited = lists() - before
+        before = lists()
+        _, second = self.launch(adapter, project["id"], "waits no more")
+        self.assertGreater(waited, 1)
+        self.assertEqual(lists() - before, 1)
+        self.assertEqual(self.placed(second["pane_id"]), f"id:repo_1::{os.path.realpath(root)}")
+
+    def test_a_root_orca_cannot_take_as_a_project_keeps_the_helm_folder(self) -> None:
+        main = self.repo("main-checkout")
+        linked = Path(self.temp.name) / "linked-root"
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "R-1", str(linked)], check=True)
+        project = self.coordinator.register_project("Linked", str(linked), project_id="linked")
+        worker, layout = self.launch(self.adapter(), project["id"], "folder fallback")
+        self.assertEqual(worker["presentation"], "orca")
+        [repo] = self.orca_state()["repos"].values()
+        self.assertEqual(repo["kind"], "folder")
+
+    def test_a_project_the_root_leaves_out_keeps_one_helm_folder(self) -> None:
+        root = self.repo("left-out")
+        project = self.coordinator.register_project("Left", str(root), project_id="left-out")
+        self.coordinator._preferences_source = dataclasses.replace(
+            self.coordinator.preferences(), orca_projects=("someone-else",)
+        )
+        self.addCleanup(setattr, self.coordinator, "_preferences_source", None)
+        worker, layout = self.launch(self.adapter(), project["id"], "folder")
+        [repo] = self.orca_state()["repos"].values()
+        home = os.path.realpath(self.coordinator.store.directory / "worktrees" / "left-out")
+        self.assertEqual((repo["path"], repo["kind"]), (home, "folder"))
+        self.assertEqual(self.placed(layout["pane_id"]), f"id:{repo['id']}::{home}")
+        self.assertFalse(any(c[:2] == ["repo", "set"] for c in self.calls()))
+
+    def test_a_repository_the_commander_added_is_used_and_never_changed(self) -> None:
+        root = self.repo("theirs")
+        real = os.path.realpath(root)
+        self.db.write_text(json.dumps({"terminals": {}, "calls": [], "n": 0, "repos": {"repo_user": {
+            "id": "repo_user", "path": real, "kind": "git", "hiddenAt": None,
+            "externalWorktreeVisibility": "hide",
+        }}}))
+        project = self.coordinator.register_project("Theirs", str(root), project_id="theirs")
+        adapter = self.adapter()
+        worker, layout = self.launch(adapter, project["id"], "on their entry")
+        # Their entry does not list outside worktrees, and Helm never changes
+        # that: the task's terminal sits on the project's own row.
+        self.assertEqual(self.placed(layout["pane_id"]), f"id:repo_user::{real}")
+        adapter.client.workspace_close(self.space("theirs")["workspace_id"])
+        changed = [c for c in self.calls()
+                   if c[:2] in (["repo", "add"], ["repo", "set"], ["repo", "hide"], ["worktree", "set"])]
+        self.assertEqual(changed, [])
+        self.assertIsNone(self.orca_state()["repos"]["repo_user"]["hiddenAt"])
+
+    def test_a_task_worktree_removed_outside_helm_is_gone_not_a_crash(self) -> None:
+        root = self.repo("removed")
+        project = self.coordinator.register_project("Removed", str(root), project_id="removed")
+        adapter = self.adapter()
+        worker, layout = self.launch(adapter, project["id"], "will vanish")
+        # The commander deletes the task's entry in Orca: Orca runs a real
+        # `git worktree remove`, and the terminal in it is orphaned.
+        subprocess.run(
+            ["git", "-C", str(root), "worktree", "remove", "--force", worker["workspace"]], check=True
+        )
+        self.set_terminal(layout["pane_id"], closed=True)
+        status = adapter.client.pane_status(layout["pane_id"])["result"]["pane"]
+        self.assertFalse(status["alive"])
+        # A terminal for a worktree Orca no longer lists lands on the project row.
+        home = os.path.realpath(root)
+        self.assertEqual(
+            adapter.client._placement_for(home, worker["workspace"], "fallback"), f"id:repo_1::{home}"
+        )
+        # The project's next task still lands in its own entry.
+        other, other_layout = self.launch(adapter, project["id"], "still works")
+        self.assertEqual(
+            self.placed(other_layout["pane_id"]), f"id:repo_1::{os.path.realpath(other['workspace'])}"
+        )
+
+    def test_closing_the_space_hides_only_the_project_entry_helm_added(self) -> None:
+        root = self.repo("closing")
+        project = self.coordinator.register_project("Closing", str(root), project_id="closing")
+        adapter = self.adapter()
+        self.launch(adapter, project["id"], "close me")
+        adapter.client.workspace_close(self.space("closing")["workspace_id"])
+        self.assertEqual(self.orca_state()["repos"]["repo_1"]["hiddenAt"], 1)
+        self.assertFalse(any(
+            c[:1] == ["open"] or c[:2] in (["repo", "rm"], ["worktree", "rm"], ["worktree", "create"])
+            for c in self.calls()
+        ))
+        self.assertTrue(all(t["closed"] for t in self.orca_state()["terminals"].values()))
+        # The project's next space shows its entry again.
+        self.launch(adapter, project["id"], "back again")
+        self.assertIsNone(self.orca_state()["repos"]["repo_1"]["hiddenAt"])
+
+    def test_registering_a_repository_is_refused_unless_a_space_asked_for_it(self) -> None:
+        root = self.repo("guarded")
+        client = OrcaClient(self.exe, state_dir=self.coordinator.store.directory)
+        for refused in (["repo", "add", "--path", str(root), "--kind", "git"],
+                        ["repo", "set", "--repo", "id:repo_1", "--external-worktree-visibility", "show"],
+                        ["repo", "set", "--repo", "id:repo_1", "--browser-profile", "x"]):
+            with self.assertRaises(HerdrUnavailable, msg=refused):
+                client._run(refused)
+        # A linked worktree is never registered as a project of its own.
+        linked = Path(self.temp.name) / "linked"
+        subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "-b", "L-1", str(linked)], check=True)
+        with self.assertRaises(HerdrUnavailable):
+            client._register_home(str(linked), "git")
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":
