@@ -8,11 +8,16 @@ ownership is a ledger in Helm's state directory: a handle and the
 incarnation Orca gave it when Helm created it. Anything not in that ledger,
 or whose incarnation has changed, is refused.
 
-Orca places a terminal in an Orca workspace, and Helm never registers one.
-Terminals go to the workspace of the Orca terminal Helm is running in
-(`ORCA_WORKTREE_ID`, which Orca exports in its terminals), or to the one
-named by `HELM_ORCA_WORKTREE`, and each starts by `cd`-ing into Helm's own
-worktree. Nothing here raises or focuses a window.
+Orca places a terminal only in a folder registered in its sidebar. Each
+project's space goes into that project's own Helm worktree folder
+(`<state>/worktrees/<project>`), registered as an Orca folder workspace and
+recorded as Helm's; on release Helm hides it (`repo hide`), because Orca
+refuses to remove a folder workspace. `HELM_ORCA_WORKTREE` overrides the
+placement. Each terminal starts by `cd`-ing into Helm's own directory for
+it. Nothing here raises or focuses a window.
+
+A wake is an Orca orchestration message pointing at Helm's inbox, never
+typed text, and Helm's inbox stays the message of record.
 """
 from __future__ import annotations
 
@@ -34,16 +39,27 @@ APP_BUNDLE_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
 #: Flags and commands that would move the user's attention or reach beyond
 #: the one terminal named. Checked on every call, so no code path can send one.
-FORBIDDEN_FLAGS = frozenset({"--focus", "--activate", "--run-hooks", "--all"})
+FORBIDDEN_FLAGS = frozenset({"--focus", "--activate", "--run-hooks", "--all", "--interrupt"})
 FORBIDDEN_COMMANDS = frozenset({
-    ("open",), ("terminal", "switch"), ("terminal", "focus"), ("repo", "add"),
+    ("open",), ("terminal", "switch"), ("terminal", "focus"), ("repo", "rm"),
     ("agent", "launch"), ("worktree", "create"), ("worktree", "rm"),
+})
+#: Commands that change Orca's own records. Each is allowed only on a folder
+#: Helm registered itself: see `OrcaClient._guard`.
+GUARDED_COMMANDS = frozenset({
+    ("repo", "add"), ("repo", "hide"), ("repo", "unhide"), ("worktree", "set"),
 })
 
 #: Orca's answer for a handle it does not know, and for one whose process is
 #: gone. Both mean the recorded terminal is over.
 GONE_CODES = frozenset({"terminal_handle_stale", "terminal_not_writable", "terminal_not_found"})
 RETRY_CODES = frozenset({"runtime_unavailable"})
+
+#: The subject an agent sees when it checks the mail a wake left.
+WAKE_SUBJECT = "Helm: a message is waiting in your Helm inbox"
+#: Orca's default board columns: a card waiting on the commander, and back.
+ATTENTION_STATUS, WORKING_STATUS = "in-review", "in-progress"
+CARD_COMMENT_LIMIT = 200
 
 
 def orca_executable() -> str | None:
@@ -65,8 +81,10 @@ def inside_orca() -> bool:
 class OrcaClient:
     presentation = "orca"
     drives_a_terminal = True
+    places_in_home = True
     CALL_TIMEOUT = 30.0
     RETRY_SECONDS = 3.0
+    STATUS_WAIT_MS = "200"
     KEY_BYTES = {"Enter": "\r", "Escape": "\x1b", "Tab": "\t", "C-c": "\x03"}
     DIRECTIONS = {"right": "vertical", "down": "horizontal"}
 
@@ -76,6 +94,9 @@ class OrcaClient:
         self._pending_text: dict[str, str] = {}
         self._reachable: bool | None = None
         self._placement: str | None = None
+        #: What Orca said about the last wake: its message id and, when it
+        #: held the message, why.
+        self.last_receipt: dict[str, Any] = {}
 
     def bind_state(self, directory: Path) -> None:
         self.state_dir = Path(directory)
@@ -105,20 +126,33 @@ class OrcaClient:
         return self.chosen() and bool(self.executable) and self.reachable()
 
     def worker_environment(self) -> dict[str, str]:
-        """What a worker's scrubbed environment needs to reach the same Orca."""
+        """What a worker's scrubbed environment needs to reach the same Orca.
+
+        No placement: a lead's workers go into their project's registered
+        folder, found in the shared ledger, unless the commander pinned one.
+        """
         env = {"HELM_PRESENTATION": "orca", "HELM_ORCA_BIN": str(self.executable or "")}
-        with contextlib.suppress(HerdrUnavailable):
-            env["HELM_ORCA_WORKTREE"] = self._worktree()
+        explicit = os.environ.get("HELM_ORCA_WORKTREE", "").strip()
+        if explicit:
+            env["HELM_ORCA_WORKTREE"] = explicit
         return env
 
     # -- transport ---------------------------------------------------------
 
-    def _run(self, args: Sequence[str], *, timeout: float | None = None) -> dict[str, Any]:
+    def _run(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float | None = None,
+        tolerate: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
         args = list(args)
         if FORBIDDEN_FLAGS.intersection(args) or any(
             tuple(args[: len(c)]) == c for c in FORBIDDEN_COMMANDS
         ):
             raise HerdrUnavailable(f"refusing Orca command {' '.join(args[:2])!r}")
+        if tuple(args[:2]) in GUARDED_COMMANDS:
+            self._guard(args)
         if not self.executable:
             raise HerdrUnavailable("no Orca CLI found")
         deadline = time.monotonic() + self.RETRY_SECONDS
@@ -149,6 +183,8 @@ class OrcaClient:
                 return parsed
             error = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
             code = str(error.get("code") or "")
+            if code in tolerate:
+                return parsed
             if code in RETRY_CODES and time.monotonic() < deadline:
                 time.sleep(0.3)
                 continue
@@ -162,19 +198,60 @@ class OrcaClient:
             raise HerdrUnavailable("Orca is unavailable; using Helm's terminal worker path")
         return self._run(args, **kwargs)
 
+    def _homes_root(self) -> str:
+        if self.state_dir is None:
+            raise HerdrUnavailable("no Helm state bound to the Orca client")
+        return os.path.realpath(self.state_dir / "worktrees")
+
+    def _guard(self, args: list[str]) -> None:
+        """Refuse a change to Orca's records unless it is to a folder Helm owns.
+
+        `repo add` registers only an ordinary folder inside Helm's own
+        worktrees directory; `repo hide`/`unhide` and `worktree set` touch
+        only a folder the ledger says Helm registered. The ledger is read
+        without its lock because a caller may already hold it.
+        """
+        def value(flag: str) -> str:
+            return args[args.index(flag) + 1] if flag in args[:-1] else ""
+
+        command = tuple(args[:2])
+        if command == ("repo", "add"):
+            path = os.path.realpath(value("--path") or "/")
+            if value("--kind") == "folder" and path.startswith(self._homes_root() + os.sep):
+                return
+            raise HerdrUnavailable(f"refusing to register {path!r} in Orca: not a Helm worktree folder")
+        owned = [h for h in self._read_ledger().get("homes", {}).values() if h.get("owned")]
+        if command in (("repo", "hide"), ("repo", "unhide")):
+            if value("--repo") in {f"id:{h.get('repo_id')}" for h in owned}:
+                return
+        elif value("--worktree") in {h.get("worktree") for h in owned if not h.get("hidden")}:
+            return
+        raise HerdrUnavailable(f"refusing Orca {' '.join(command)}: Helm did not register that folder")
+
     # -- ledger ------------------------------------------------------------
+
+    def _ledger_path(self) -> Path:
+        if self.state_dir is None:
+            raise HerdrUnavailable("no Helm state bound to the Orca client")
+        return self.state_dir / "orca-terminals.json"
+
+    def _read_ledger(self) -> dict[str, Any]:
+        path = self._ledger_path()
+        try:
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            return {}
 
     @contextlib.contextmanager
     def _ledger(self) -> Iterator[dict[str, Any]]:
-        if self.state_dir is None:
-            raise HerdrUnavailable("no Helm state bound to the Orca client")
-        path = self.state_dir / "orca-terminals.json"
-        lock_path = self.state_dir / "orca-terminals.lock"
+        path = self._ledger_path()
+        lock_path = path.with_suffix(".lock")
         with lock_path.open("a+", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 ledger = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
                 ledger.setdefault("panes", {})
+                ledger.setdefault("homes", {})
                 before = json.dumps(ledger, sort_keys=True)
                 yield ledger
                 if json.dumps(ledger, sort_keys=True) != before:
@@ -206,25 +283,35 @@ class OrcaClient:
             raise HerdrNotFound(f"no live Helm terminals in {key} {value!r}")
         return live
 
+    def _group_entry(self, key: str, value: str) -> dict[str, Any]:
+        """Any recorded terminal of a workspace or tab, closed or not."""
+        with self._ledger() as ledger:
+            for entry in ledger["panes"].values():
+                if entry.get(key) == value:
+                    return dict(entry)
+        raise HerdrUnavailable(f"refusing Orca {key} {value!r}: Helm did not start it")
+
     def _mark_closed(self, handle: str) -> None:
         with self._ledger() as ledger:
             entry = ledger["panes"].get(handle)
             if isinstance(entry, dict):
                 entry["closed"] = True
 
+    def _show_terminal(self, handle: str, incarnation: Any) -> dict[str, Any]:
+        reply = self._call(["terminal", "show", "--terminal", handle])
+        terminal = (reply.get("result") or {}).get("terminal") or {}
+        if terminal.get("incarnationId") != incarnation:
+            raise HerdrNotFound(f"Orca terminal {handle!r} is no longer the one Helm started")
+        return terminal
+
     def _show(self, handle: str) -> dict[str, Any]:
         """The live terminal behind an owned handle, refusing a different incarnation."""
         entry = self._entry(handle)
         try:
-            reply = self._call(["terminal", "show", "--terminal", handle])
+            return self._show_terminal(handle, entry.get("incarnation"))
         except HerdrNotFound:
             self._mark_closed(handle)
             raise
-        terminal = (reply.get("result") or {}).get("terminal") or {}
-        if terminal.get("incarnationId") != entry.get("incarnation"):
-            self._mark_closed(handle)
-            raise HerdrNotFound(f"Orca terminal {handle!r} is no longer the one Helm started")
-        return terminal
 
     def _live(self, handle: str) -> dict[str, Any]:
         terminal = self._show(handle)
@@ -233,7 +320,7 @@ class OrcaClient:
             raise HerdrNotFound(f"Orca terminal {handle!r} has exited")
         return terminal
 
-    # -- creation ----------------------------------------------------------
+    # -- placement ---------------------------------------------------------
 
     def _worktree(self) -> str:
         if self._placement is None:
@@ -257,6 +344,68 @@ class OrcaClient:
                 )
         return self._placement
 
+    def _register_home(self, home: str) -> str:
+        """Register a project's Helm worktree folder in Orca; its selector.
+
+        Idempotent. A folder already in Orca's sidebar that Helm did not add is
+        used but never recorded as Helm's, so Helm never hides it or writes on
+        its card. A folder Helm added and later hid is shown again.
+        """
+        path = os.path.realpath(home)
+        if not path.startswith(self._homes_root() + os.sep):
+            raise HerdrUnavailable(f"refusing to place Orca terminals in {path!r}: not a Helm worktree folder")
+        Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+        known = self._read_ledger().get("homes", {}).get(path) or {}
+        repos = (self._call(["repo", "list"]).get("result") or {}).get("repos") or []
+        repo = next((r for r in repos if os.path.realpath(str(r.get("path") or "")) == path), None)
+        owned = bool(known.get("owned")) if repo is not None else True
+        if repo is None:
+            reply = self._call(["repo", "add", "--path", path, "--kind", "folder"])
+            repo = (reply.get("result") or {}).get("repo") or {}
+        if not repo.get("id"):
+            raise HerdrUnavailable("Orca did not return the folder it registered")
+        if owned and repo.get("hiddenAt"):
+            # Helm hid it on an earlier release; the ledger already names it
+            # Helm's, which `_guard` requires. `repo add` would not unhide it.
+            self._call(["repo", "unhide", "--repo", f"id:{repo['id']}"])
+        listed = (self._call(["worktree", "list", "--repo", f"id:{repo['id']}"]).get("result") or {})
+        worktree = next(
+            (w for w in listed.get("worktrees") or []
+             if os.path.realpath(str(w.get("path") or "")) == path),
+            None,
+        )
+        if not worktree or not worktree.get("id"):
+            raise HerdrUnavailable("Orca did not list a workspace for the folder Helm registered")
+        selector = f"id:{worktree['id']}"
+        with self._ledger() as ledger:
+            record = ledger["homes"].setdefault(path, {})
+            record.update({"repo_id": repo["id"], "worktree": selector, "owned": owned, "hidden": False})
+            record.setdefault("mirror", "")
+        return selector
+
+    def _release_home(self, home: str | None) -> None:
+        """Hide a folder Helm registered once no Helm terminal is left in it."""
+        if not home:
+            return
+        with self._ledger() as ledger:
+            record = dict(ledger["homes"].get(home) or {})
+            busy = any(
+                e.get("home") == home and not e.get("closed") for e in ledger["panes"].values()
+            )
+        if busy or not record.get("owned") or record.get("hidden"):
+            return
+        sender = self._read_ledger().get("sender") or {}
+        if sender.get("home") == home:
+            self._close_sender()
+        if record.get("mirror"):
+            with contextlib.suppress(HerdrUnavailable):
+                self._set_card(record, "")
+        self._call(["repo", "hide", "--repo", f"id:{record['repo_id']}"])
+        with self._ledger() as ledger:
+            ledger["homes"].setdefault(home, {}).update({"hidden": True, "mirror": ""})
+
+    # -- creation ----------------------------------------------------------
+
     @staticmethod
     def _cd(cwd: str | None) -> str:
         return f"cd {shlex.quote(cwd or os.path.expanduser('~'))}"
@@ -265,7 +414,9 @@ class OrcaClient:
     def _mint(prefix: str) -> str:
         return f"{prefix}-{new_id('x')[-12:].lower()}"
 
-    def _record(self, terminal: dict[str, Any], *, workspace: str, tab: str) -> str:
+    def _record(
+        self, terminal: dict[str, Any], *, workspace: str, tab: str, placement: str, home: str | None
+    ) -> str:
         handle = terminal.get("handle")
         incarnation = terminal.get("incarnationId")
         if not handle or not incarnation:
@@ -276,22 +427,39 @@ class OrcaClient:
                 "workspace": workspace,
                 "tab": tab,
                 "orca_tab": terminal.get("tabId"),
+                "placement": placement,
+                "home": home,
                 "created_at": time.time(),
             }
         return str(handle)
 
-    def _create(self, *, workspace: str, tab: str, label: str, cwd: str | None) -> str:
-        worktree = self._worktree()
+    def _create(
+        self, *, workspace: str, tab: str, label: str, cwd: str | None, placement: str, home: str | None
+    ) -> str:
         reply = self._call([
-            "terminal", "create", "--worktree", worktree, "--title", label,
+            "terminal", "create", "--worktree", placement, "--title", label,
             "--command", self._cd(cwd),
         ])
         terminal = (reply.get("result") or {}).get("terminal") or {}
-        return self._record(terminal, workspace=workspace, tab=tab)
+        return self._record(terminal, workspace=workspace, tab=tab, placement=placement, home=home)
 
-    def workspace_create(self, label: str, cwd: str | None = None) -> dict[str, Any]:
+    def workspace_create(
+        self, label: str, cwd: str | None = None, home: str | None = None
+    ) -> dict[str, Any]:
+        """A project's space: in `home`, the project's Helm worktree folder.
+
+        `HELM_ORCA_WORKTREE` still wins, and without a home the space goes to
+        the workspace of the Orca terminal Helm runs in.
+        """
+        explicit = os.environ.get("HELM_ORCA_WORKTREE", "").strip()
+        if home and not explicit:
+            placement, home = self._register_home(home), os.path.realpath(home)
+        else:
+            placement, home = self._worktree(), None
         workspace_id, tab_id = self._mint("ow"), self._mint("ot")
-        pane = self._create(workspace=workspace_id, tab=tab_id, label=label, cwd=cwd)
+        pane = self._create(
+            workspace=workspace_id, tab=tab_id, label=label, cwd=cwd, placement=placement, home=home
+        )
         return {
             "result": {
                 "workspace": {"workspace_id": workspace_id, "label": label},
@@ -309,8 +477,12 @@ class OrcaClient:
 
     def tab_create(self, workspace_id: str, label: str, cwd: str) -> dict[str, Any]:
         self.workspace_get(workspace_id)
+        entry = self._group_entry("workspace", workspace_id)
         tab_id = self._mint("ot")
-        pane = self._create(workspace=workspace_id, tab=tab_id, label=label, cwd=cwd)
+        pane = self._create(
+            workspace=workspace_id, tab=tab_id, label=label, cwd=cwd,
+            placement=entry.get("placement") or self._worktree(), home=entry.get("home"),
+        )
         return {
             "result": {
                 "tab": {"tab_id": tab_id, "workspace_id": workspace_id},
@@ -328,7 +500,10 @@ class OrcaClient:
         ])
         result = reply.get("result") or {}
         terminal = result.get("terminal") or result.get("split") or result
-        pane = self._record(terminal, workspace=entry["workspace"], tab=entry["tab"])
+        pane = self._record(
+            terminal, workspace=entry["workspace"], tab=entry["tab"],
+            placement=entry.get("placement") or "", home=entry.get("home"),
+        )
         return {"result": {"pane": {"pane_id": pane}}}
 
     # -- naming ------------------------------------------------------------
@@ -378,20 +553,145 @@ class OrcaClient:
             raise HerdrUnavailable(f"Helm cannot send key {keys!r} to Orca")
         return self._send(pane_id, raw, enter=False)
 
+    # -- wake --------------------------------------------------------------
+
+    def _sender(self, near: dict[str, Any]) -> str:
+        """The terminal a wake is sent from.
+
+        Orca names a sender on every message and does not check it, so the
+        name is only a return address: the Orca terminal Helm runs in, else
+        one long-lived terminal Helm opened for the purpose and recorded.
+        """
+        own = os.environ.get("ORCA_TERMINAL_HANDLE", "").strip()
+        if own:
+            return own
+        sender = self._read_ledger().get("sender") or {}
+        if sender.get("handle"):
+            try:
+                terminal = self._show_terminal(sender["handle"], sender.get("incarnation"))
+                if not terminal.get("orphaned") and terminal.get("connected") is not False:
+                    return str(sender["handle"])
+            except HerdrNotFound:
+                pass
+        placement = near.get("placement") or self._worktree()
+        reply = self._call([
+            "terminal", "create", "--worktree", placement, "--title", "Helm sender",
+            "--command", self._cd(near.get("home")),
+        ])
+        terminal = (reply.get("result") or {}).get("terminal") or {}
+        if not terminal.get("handle") or not terminal.get("incarnationId"):
+            raise HerdrUnavailable("Orca did not return a sender terminal")
+        with self._ledger() as ledger:
+            ledger["sender"] = {
+                "handle": terminal["handle"],
+                "incarnation": terminal["incarnationId"],
+                "placement": placement,
+                "home": near.get("home"),
+                "created_at": time.time(),
+            }
+        return str(terminal["handle"])
+
+    def _close_sender(self) -> None:
+        sender = self._read_ledger().get("sender") or {}
+        if not sender.get("handle"):
+            return
+        with contextlib.suppress(HerdrNotFound, HerdrUnavailable):
+            self._show_terminal(sender["handle"], sender.get("incarnation"))
+            self._call(["terminal", "close", "--terminal", sender["handle"]])
+        with self._ledger() as ledger:
+            ledger.pop("sender", None)
+
+    def wake(self, pane_id: str, pointer: str) -> str:
+        """Point a worker at its Helm inbox through Orca's mail; nothing is typed.
+
+        `pinged`: Orca accepted it and will notify the agent. `held`: Orca
+        queued it because the agent is at a prompt that needs a person, or
+        cannot yet be verified to accept input; Orca delivers it later.
+        """
+        entry = self._entry(pane_id)
+        self._live(pane_id)
+        sender = self._sender(entry)
+        try:
+            reply = self._call([
+                "orchestration", "send", "--to", pane_id, "--from", sender,
+                "--subject", WAKE_SUBJECT, "--body", pointer, "--type", "handoff", "--full",
+            ])
+        except HerdrNotFound:
+            self._mark_closed(pane_id)
+            raise
+        result = reply.get("result") or {}
+        held = next(
+            (w for w in result.get("warnings") or []
+             if isinstance(w, dict) and w.get("code") == "recipient_delivery_held"),
+            None,
+        )
+        self.last_receipt = {
+            "message_id": (result.get("message") or {}).get("id"),
+            "held": held is not None,
+            "detail": str((held or {}).get("message") or ""),
+        }
+        return "held" if held else "pinged"
+
+    # -- card --------------------------------------------------------------
+
+    def _set_card(self, home: dict[str, Any], text: str) -> None:
+        args = ["worktree", "set", "--worktree", home["worktree"]]
+        if text:
+            args += ["--comment", text, "--workspace-status", ATTENTION_STATUS, "--unread"]
+        else:
+            args += ["--comment", "", "--workspace-status", WORKING_STATUS, "--read"]
+        self._call(args)
+
+    def mirror_status(self, workspace_id: str, text: str) -> dict[str, Any]:
+        """Show `text` on the card of the folder a Helm space lives in.
+
+        Only a folder Helm registered: a pinned or user-owned workspace is
+        never written on. "" clears what Helm set, and nothing else.
+        """
+        text = " ".join(text.split())[:CARD_COMMENT_LIMIT]
+        home_path = self._group_entry("workspace", workspace_id).get("home")
+        with self._ledger() as ledger:
+            home = dict(ledger["homes"].get(home_path or "") or {})
+        if not home.get("owned") or home.get("hidden") or (home.get("mirror") or "") == text:
+            return {}
+        self._set_card(home, text)
+        with self._ledger() as ledger:
+            ledger["homes"][home_path]["mirror"] = text
+        return {}
+
     # -- status and close --------------------------------------------------
 
     def pane_status(self, pane_id: str) -> dict[str, Any]:
+        """Alive or not, and what the agent in it is doing when it is alive.
+
+        `terminal wait --for tui-idle` answers at once with Orca's reason when
+        the agent sits at a prompt that needs a person (such as
+        `agent-trust-workspace`), is satisfied when it is idle, and times out
+        while it is busy.
+        """
         terminal = self._show(pane_id)
         alive = not terminal.get("orphaned") and terminal.get("connected") is not False
-        return {
-            "result": {
-                "pane": {
-                    "pane_id": pane_id,
-                    "alive": alive,
-                    "status": "running" if alive else "exited",
-                }
-            }
+        pane: dict[str, Any] = {
+            "pane_id": pane_id,
+            "alive": alive,
+            "status": "running" if alive else "exited",
         }
+        if alive:
+            with contextlib.suppress(HerdrUnavailable):
+                reply = self._call(
+                    ["terminal", "wait", "--terminal", pane_id, "--for", "tui-idle",
+                     "--timeout-ms", self.STATUS_WAIT_MS],
+                    tolerate=frozenset({"timeout"}),
+                )
+                wait = (reply.get("result") or {}).get("wait") or {}
+                reason = str(wait.get("blockedReason") or "")
+                if reason:
+                    pane["agent_status"], pane["blocked_reason"] = "blocked", reason
+                elif reply.get("ok") is True and wait.get("satisfied") is True:
+                    pane["agent_status"] = "idle"
+                else:
+                    pane["agent_status"] = "working"
+        return {"result": {"pane": pane}}
 
     def pane_close(self, pane_id: str) -> dict[str, Any]:
         try:
@@ -409,8 +709,17 @@ class OrcaClient:
         return {}
 
     def workspace_close(self, workspace_id: str) -> dict[str, Any]:
-        for handle in self._group("workspace", workspace_id):
+        home = self._group_entry("workspace", workspace_id).get("home")
+        try:
+            handles = self._group("workspace", workspace_id)
+        except HerdrNotFound:
+            handles = []
+        for handle in handles:
             self.pane_close(handle)
+        # Released even when its terminals had already gone on their own.
+        self._release_home(home)
+        if not handles:
+            raise HerdrNotFound(f"no live Helm terminals in workspace {workspace_id!r}")
         return {}
 
     # Orca reads an agent's state from the terminal itself, so Herdr's

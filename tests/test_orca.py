@@ -88,6 +88,45 @@ FAKE_ORCA = textwrap.dedent(
         find(opt("--terminal"))["title"] = opt("--title"); reply({{}})
     if cmd == ("terminal", "close"):
         t = find(opt("--terminal")); t["closed"] = True; reply({{"close": {{}}}})
+    repos = state.setdefault("repos", {{}})
+    if cmd == ("repo", "list"):
+        reply({{"repos": list(repos.values())}})
+    if cmd == ("repo", "add"):
+        path = opt("--path")
+        for r in repos.values():
+            if r["path"] == path:
+                reply({{"repo": r}})
+        rid = "repo_%d" % (len(repos) + 1)
+        repos[rid] = {{"id": rid, "path": path, "kind": opt("--kind"), "hiddenAt": None}}
+        reply({{"repo": repos[rid]}})
+    if cmd in (("repo", "hide"), ("repo", "unhide")):
+        r = repos[opt("--repo")[3:]]
+        r["hiddenAt"] = 1 if cmd[1] == "hide" else None
+        reply({{"repo": r}})
+    if cmd == ("worktree", "list"):
+        r = repos[opt("--repo")[3:]]
+        reply({{"worktrees": [{{"id": r["id"] + "::" + r["path"], "path": r["path"]}}]}})
+    if cmd == ("worktree", "set"):
+        cards = state.setdefault("cards", {{}})
+        cards[opt("--worktree")] = {{"comment": opt("--comment"), "status": opt("--workspace-status"),
+                                     "unread": "--unread" in args}}
+        reply({{"worktree": {{}}}})
+    if cmd == ("terminal", "wait"):
+        t = find(opt("--terminal"))
+        agent = t.get("agent", "working")
+        if agent == "working":
+            fail("timeout")
+        reply({{"wait": {{"satisfied": agent == "idle",
+                          "blockedReason": t.get("blocked_reason")}}}})
+    if cmd == ("orchestration", "send"):
+        t = find(opt("--to"))
+        mail = state.setdefault("mail", [])
+        mail.append({{"to": opt("--to"), "from": opt("--from"), "subject": opt("--subject"),
+                      "body": opt("--body"), "type": opt("--type")}})
+        warnings = []
+        if t.get("agent") == "blocked":
+            warnings.append({{"code": "recipient_delivery_held", "message": "held: needs a person"}})
+        reply({{"message": {{"id": "msg_%d" % len(mail)}}, "warnings": warnings}})
     fail("unknown_command")
     """
 )
@@ -245,6 +284,113 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
                 client.workspace_create("w")
         self.assertFalse(any(c[:2] == ["terminal", "create"] for c in self.calls()))
 
+    # -- one Orca folder per project -----------------------------------------
+
+    def home(self, project: str = "p") -> str:
+        return str(self.client.state_dir / "worktrees" / project)
+
+    def set_terminal(self, handle: str, **fields: object) -> None:
+        state = self.orca_state()
+        state["terminals"][handle].update(fields)
+        self.db.write_text(json.dumps(state))
+
+    def test_a_projects_space_lives_in_its_own_registered_folder(self) -> None:
+        space = self.client.workspace_create("p", cwd="/tmp", home=self.home())["result"]
+        workspace_id = space["workspace"]["workspace_id"]
+        tab = self.client.tab_create(workspace_id, "ticket", "/tmp")["result"]["root_pane"]["pane_id"]
+        real = os.path.realpath(self.home())
+        [repo] = self.orca_state()["repos"].values()
+        self.assertEqual((repo["path"], repo["kind"]), (real, "folder"))
+        for handle in (space["root_pane"]["pane_id"], tab):
+            self.assertEqual(self.terminal(handle)["worktree"], f"id:{repo['id']}::{real}")
+        # A second space for the same project registers nothing new.
+        self.client.workspace_create("p again", home=self.home())
+        self.assertEqual(sum(c[:2] == ["repo", "add"] for c in self.calls()), 1)
+
+    def test_release_hides_only_a_folder_helm_registered(self) -> None:
+        mine = self.client.workspace_create("p", home=self.home("p"))["result"]
+        state = self.orca_state()
+        theirs_path = os.path.realpath(self.home("q"))
+        os.makedirs(theirs_path)
+        state.setdefault("repos", {})["repo_user"] = {"id": "repo_user", "path": theirs_path,
+                                                      "kind": "folder", "hiddenAt": None}
+        self.db.write_text(json.dumps(state))
+        theirs = self.client.workspace_create("q", home=self.home("q"))["result"]
+
+        self.client.workspace_close(theirs["workspace"]["workspace_id"])
+        self.assertIsNone(self.orca_state()["repos"]["repo_user"]["hiddenAt"])
+        self.client.workspace_close(mine["workspace"]["workspace_id"])
+        hidden = [r for r in self.orca_state()["repos"].values() if r["hiddenAt"]]
+        self.assertEqual([r["id"] for r in hidden], ["repo_1"])
+        self.assertFalse(any(c[:2] == ["repo", "rm"] or c[:2] == ["worktree", "rm"] for c in self.calls()))
+        # The project's next space shows its folder again.
+        self.client.workspace_create("p", home=self.home("p"))
+        self.assertIsNone(self.orca_state()["repos"]["repo_1"]["hiddenAt"])
+
+    def test_orca_records_change_only_for_a_folder_helm_owns(self) -> None:
+        before = len(self.calls())
+        for refused in (["repo", "add", "--path", "/Users/someone/code", "--kind", "folder"],
+                        ["repo", "add", "--path", self.home(), "--kind", "git"],
+                        ["repo", "hide", "--repo", "id:repo_user"],
+                        ["worktree", "set", "--worktree", "id:anything", "--comment", "x"],
+                        ["orchestration", "send", "--to", "t", "--interrupt"]):
+            with self.assertRaises(HerdrUnavailable, msg=refused):
+                self.client._run(refused)
+        self.assertEqual(len(self.calls()), before)
+
+    def test_a_wake_is_orca_mail_pointing_at_the_inbox_and_types_nothing(self) -> None:
+        pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
+        self.assertEqual(self.client.wake(pane, "read your Helm inbox"), "pinged")
+        [mail] = self.orca_state()["mail"]
+        self.assertEqual((mail["to"], mail["from"], mail["body"]), (pane, "term_caller", "read your Helm inbox"))
+        self.assertEqual(self.terminal(pane)["sent"], [])
+
+        self.set_terminal(pane, agent="blocked", blocked_reason="agent-trust-workspace")
+        self.assertEqual(self.client.wake(pane, "again"), "held")
+        self.assertTrue(self.client.last_receipt["held"])
+
+    def test_outside_orca_one_sender_terminal_is_opened_and_reused(self) -> None:
+        pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": ""}):
+            self.client.wake(pane, "one")
+            self.client.wake(pane, "two")
+        senders = {m["from"] for m in self.orca_state()["mail"]}
+        self.assertEqual(len(senders), 1)
+        [sender] = senders
+        self.assertEqual(self.terminal(sender)["title"], "Helm sender")
+        self.assertNotIn(sender, json.loads((self.client.state_dir / "orca-terminals.json").read_text())["panes"])
+        # Releasing the folder it lives in closes it too.
+        self.client.workspace_close(self.client._group_entry("tab", self.ledger_tab(pane))["workspace"])
+        self.assertTrue(self.terminal(sender)["closed"])
+
+    def test_the_card_mirror_sets_and_clears_only_what_helm_set(self) -> None:
+        space = self.client.workspace_create("p", home=self.home())["result"]
+        workspace_id = space["workspace"]["workspace_id"]
+        self.client.mirror_status(workspace_id, "Helm: w asks: which file?")
+        self.client.mirror_status(workspace_id, "Helm: w asks: which file?")
+        [card] = self.orca_state()["cards"].values()
+        self.assertEqual(card, {"comment": "Helm: w asks: which file?", "status": "in-review", "unread": True})
+        self.assertEqual(sum(c[:2] == ["worktree", "set"] for c in self.calls()), 1)
+        self.client.mirror_status(workspace_id, "")
+        [card] = self.orca_state()["cards"].values()
+        self.assertEqual(card, {"comment": "", "status": "in-progress", "unread": False})
+        # A space placed by an explicit pin is never written on.
+        with mock.patch.dict(os.environ, {"HELM_ORCA_WORKTREE": "id:pinned"}):
+            pinned = self.client.workspace_create("pin", home=self.home("pin"))["result"]
+        before = len(self.calls())
+        self.client.mirror_status(pinned["workspace"]["workspace_id"], "Helm: x")
+        self.assertEqual(len(self.calls()), before)
+
+    def test_status_names_what_the_agent_is_doing(self) -> None:
+        pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
+        pane_of = lambda: self.client.pane_status(pane)["result"]["pane"]
+        self.assertEqual(pane_of()["agent_status"], "working")
+        self.set_terminal(pane, agent="idle")
+        self.assertEqual(pane_of()["agent_status"], "idle")
+        self.set_terminal(pane, agent="blocked", blocked_reason="agent-trust-workspace")
+        self.assertEqual((pane_of()["agent_status"], pane_of()["blocked_reason"]),
+                         ("blocked", "agent-trust-workspace"))
+
 
 class PresentationChoiceTests(FakeOrcaMixin, unittest.TestCase):
     def setUp(self) -> None:
@@ -332,7 +478,8 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         env = config["worker_env"]
         self.assertEqual(env["HELM_PRESENTATION"], "orca")
         self.assertEqual(env["HELM_ORCA_BIN"], self.exe)
-        self.assertEqual(env["HELM_ORCA_WORKTREE"], "id:repo::/work/space")
+        # No placement travels: a lead finds its project's folder in the ledger.
+        self.assertNotIn("HELM_ORCA_WORKTREE", env)
         self.assertNotIn("HERDR_ENV", env)
         layout = self.coordinator.store.load()["integrations"]["herdr"]["workers"][worker["id"]]
         self.assertEqual(layout["presentation"], "orca")
@@ -388,6 +535,57 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         self.assertIn(orca_worker["id"], self.coordinator.store.load()["integrations"]["herdr"]["workers"])
         self.assertNotIn(record["tab_id"], herdr.closed_tabs)
         self.assertFalse(self.orca_state()["terminals"][record["pane_id"]]["closed"])
+
+    def _orca_worker(self, name: str) -> tuple[HerdrAdapter, dict, str]:
+        root = self.repo(name)
+        project = self.coordinator.register_project(name, str(root), project_id=name)
+        task = self.coordinator.create_task(project["id"], "asks things")
+        adapter = self.adapter()
+        worker = adapter.launch_task(task["id"], [sys.executable, "-c", "import time; time.sleep(30)"], wait=False)
+        pane = self.coordinator.store.load()["integrations"]["herdr"]["workers"][worker["id"]]["pane_id"]
+        return adapter, worker, pane
+
+    def set_terminal(self, handle: str, **fields: object) -> None:
+        state = self.orca_state()
+        state["terminals"][handle].update(fields)
+        self.db.write_text(json.dumps(state))
+
+    def test_an_answer_under_orca_is_a_wake_not_typing(self) -> None:
+        adapter, worker, pane = self._orca_worker("wakes")
+        typed_before = list(self.orca_state()["terminals"][pane]["sent"])
+        self.assertEqual(adapter.answer_worker(worker["id"], "use the blue file"), "pinged")
+        self.assertEqual(adapter.last_wake_outcome, "pinged")
+        self.assertEqual(self.orca_state()["terminals"][pane]["sent"], typed_before)
+        [mail] = self.orca_state()["mail"]
+        self.assertIn("use the blue file", mail["body"])
+        self.assertEqual(len(self.coordinator.inbox_notes(worker["id"])), 1)
+
+        self.set_terminal(pane, agent="blocked", blocked_reason="agent-trust-workspace")
+        self.assertEqual(adapter.answer_worker(worker["id"], "and again"), "")
+        self.assertEqual(adapter.last_wake_outcome, "held")
+
+    def test_a_prompt_only_a_person_can_answer_reaches_the_card_and_clears(self) -> None:
+        adapter, worker, pane = self._orca_worker("trust")
+        self.assertEqual(adapter.blocked_at_prompt(), [])
+        self.set_terminal(pane, agent="blocked", blocked_reason="agent-trust-workspace")
+        [blocked] = adapter.blocked_at_prompt()
+        self.assertEqual((blocked["worker_id"], blocked["reason"]), (worker["id"], "agent-trust-workspace"))
+        adapter.mirror_attention()
+        [card] = self.orca_state()["cards"].values()
+        self.assertIn("agent-trust-workspace", card["comment"])
+        self.assertTrue(card["unread"])
+        # Helm never answers it: nothing was typed into the pane.
+        self.assertFalse(any("\r" in s for s in self.orca_state()["terminals"][pane]["sent"][1:]))
+
+        self.set_terminal(pane, agent="idle", blocked_reason=None)
+        self.coordinator.record_worker_message(worker["id"], "question", "which base branch?")
+        adapter.mirror_attention()
+        [card] = self.orca_state()["cards"].values()
+        self.assertEqual(card["comment"], "Helm: asks-things asks: which base branch?")
+        self.coordinator.record_worker_message(worker["id"], "answer", "main")
+        adapter.mirror_attention()
+        [card] = self.orca_state()["cards"].values()
+        self.assertEqual((card["comment"], card["unread"]), ("", False))
 
 
 if __name__ == "__main__":
