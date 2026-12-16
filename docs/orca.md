@@ -32,14 +32,20 @@ which host the session picks and why.
 
 Helm keeps owning its worktrees, so the Orca client (`helm/orca.py`) uses
 Orca terminals only. It never creates or removes an Orca worktree, never
-launches an Orca agent, never adds a repo and never changes Orca's settings.
+launches an Orca agent and never changes Orca's settings. The host interface
+it implements, and the decisions behind it, are in
+[workbench-hosts.md](workbench-hosts.md).
 
-Orca places every terminal in an Orca workspace, and Helm never registers
-one. Its terminals go into the workspace of the Orca terminal Helm runs in
-(`ORCA_WORKTREE_ID`, also exported by Orca), or the one
-`HELM_ORCA_WORKTREE` names as an Orca selector. Each terminal starts by
-`cd`-ing into Helm's own directory for it. With no workspace to place into,
-the launch falls back to the process launcher.
+Orca places every terminal in a folder registered in its sidebar. Each
+project gets one: its own Helm worktree folder, `state/worktrees/<project>`,
+registered with `orca repo add --kind folder` the first time a space opens
+and recorded in the ledger as Helm's. A folder already in the sidebar that
+Helm did not add is used but never recorded as Helm's. When Helm closes the
+project's space it hides the folder it registered (`orca repo hide`;
+Orca refuses `worktree rm` on a folder workspace) and shows it again
+(`orca repo unhide`) the next time. `HELM_ORCA_WORKTREE` pins a placement
+instead, as an Orca selector. Each terminal starts by `cd`-ing into Helm's
+own directory for it.
 
 The layout follows Herdr's: one Helm workspace per project, one tab per
 ticket, one pane per agent. The workspace and tab are Helm-minted ids
@@ -66,16 +72,37 @@ A recorded terminal that Orca no longer knows, has exited, or now runs a
 different incarnation reads as gone, the same not-found Herdr gives, so a
 worker's pid witness marks it orphaned rather than lost.
 
+## Waking, status and the card
+
+A wake is Orca mail, never typed text. `orca orchestration send --to
+<terminal>` carries a one-line pointer at the worker's Helm inbox; Orca
+types only its own short notice when the agent is idle, and holds the mail
+while the agent sits at a prompt that needs a person. Helm reads the
+`--full` receipt: `recipient_delivery_held` is reported as `held`, anything
+else as `pinged`. The sender is the Orca terminal Helm runs in, else one
+long-lived terminal titled "Helm sender" that Helm opens and records. Orca
+does not check `--from`, which is one more reason its mail is never
+authority. The inbox stays the message of record.
+
+Status is `orca terminal wait --for tui-idle` with a short timeout:
+satisfied means idle, a `blockedReason` (such as `agent-trust-workspace`)
+means a prompt only a person can answer, a timeout means busy. `helm
+pending` lists every worker at such a prompt; Helm never answers it.
+
+On each `helm pending`, Helm also writes what waits on the commander in a
+project (a worker's question or blocker, or a prompt that needs a person)
+onto that project's Orca card as a comment, moves it to `in-review` and
+marks it unread, and clears it back to `in-progress` once nothing waits.
+Only a folder Helm registered is ever written on.
+
 ## One host per worker
 
 Each worker records its host (`presentation` on the worker and on its
-layout record), and its scrubbed environment gets `HELM_PRESENTATION`,
-`HELM_ORCA_BIN` and `HELM_ORCA_WORKTREE`, so the worker's own `helm worker
-message` reaches the same Orca. A session presenting through one host
-treats another host's records as "cannot tell", never as gone, and does not
-open a second space for a project whose space lives elsewhere: that
+layout record), and its scrubbed environment gets `HELM_PRESENTATION` and
+`HELM_ORCA_BIN` (and `HELM_ORCA_WORKTREE` only when the commander pinned
+one), so the worker's own `helm worker message` reaches the same Orca and a
+lead's workers land in their project's folder. A session presenting through
+one host treats another host's records as "cannot tell", never as gone, and
+does not open a second space for a project whose space lives elsewhere: that
 project's next worker starts through the process launcher. Records written
 before hosts were recorded belong to Herdr and hc.
-
-Helm keeps typing into its own worker terminals. It does not use Orca's
-orchestration mail.
