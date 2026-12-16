@@ -1338,8 +1338,17 @@ class HerdrAdapter:
         the directory is presentation, never isolation.
         """
         if getattr(self.client, "places_in_home", False):
-            # A host that places terminals only in a folder it knows (Orca)
-            # gets the project's own Helm worktree folder: one entry per project.
+            # A host that places terminals only in an entry it knows (Orca)
+            # gets one entry per project: the project's repository, so each
+            # task's worktree is listed under it, unless the root left the
+            # project out; then the project's own Helm worktree folder.
+            if self.coordinator.preferences().registers_orca_project(project["id"]):
+                # A root Orca cannot take as a project (a linked worktree, an
+                # older Orca) still gets the project's Helm folder entry.
+                with contextlib.suppress(HerdrUnavailable):
+                    return self.client.workspace_create(
+                        label, str(project["root"]), home=str(project["root"]), kind="git"
+                    )
             home = self.coordinator.store.directory / "worktrees" / project["id"]
             return self.client.workspace_create(label, str(project["root"]), home=str(home))
         try:
