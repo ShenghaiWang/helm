@@ -35,13 +35,16 @@ session.
 | feedback | no | Not read from the host. A worker's prompt hook records what reached its session (see below). |
 | transcript | no | Not used yet. |
 
-`places_in_home = True` marks a host that places terminals only in a folder
-registered with it. `workspace_create` then also gets `home=`, the
-project's own Helm worktree folder.
+`places_in_home = True` marks a host that places terminals only in an entry
+registered with it. `workspace_create` then also gets `home=` and `kind=`:
+the project's repository (`git`), or, for a project the root left out of
+`orca.register_projects`, the project's own Helm worktree folder
+(`folder`). Under a repository, the host places each later terminal by its
+directory, in the task worktree's own entry.
 
 | Capability | Herdr | Orca |
 | --- | --- | --- |
-| present | a pane | `orca terminal create --worktree <folder> --command ... --title ...` |
+| present | a pane | `orca terminal create --worktree <task worktree entry> --command ... --title ...` |
 | status | Herdr's agent hooks | `orca terminal wait --for tui-idle`: satisfied when idle, a `blockedReason` such as `agent-trust-workspace` at a prompt that needs a person, a timeout while busy |
 | wake | typing | `orca orchestration send --to <terminal> --from <sender>`, with the receipt read from `--full` |
 | mirror_status | none | `orca worktree set --comment ... --workspace-status ... --unread`, and back |
@@ -54,7 +57,7 @@ project's own Helm worktree folder.
 | Worktrees | Helm creates and owns them. Never Orca `worktree create` or `rm`, never `orca agent launch`. |
 | Surface | Orca terminals, not Orca chat agents, so Helm keeps full control of the command, environment, settings and model. |
 | Orca's global status hooks | Allowed in Helm workers, so Orca can show and wake them. |
-| Placement | One Orca sidebar entry per project: the project's Helm worktree folder, registered with `orca repo add --kind folder` and recorded as Helm's. A folder already in the sidebar is used, never recorded as Helm's, never hidden or written on. On release Helm runs `orca repo hide`, because Orca refuses `worktree rm` on a folder workspace. `HELM_ORCA_WORKTREE` pins a placement instead. |
+| Placement | One Orca project entry per project: its repository, registered with `orca repo add --kind git`, recorded as Helm's, with outside worktrees shown on that entry only. Each task's terminals go in the entry Orca lists for the task's Helm worktree; the report pane and the card stay on the project's row. An entry already in the sidebar is used, never recorded as Helm's, never changed, hidden or written on. A project left out of `orca.register_projects` gets one Helm folder entry instead. On release Helm runs `orca repo hide`: Orca has no command to remove a project. `HELM_ORCA_WORKTREE` pins a placement instead. |
 | Wake | Orca mail pointing at the Helm inbox. The sender is the Orca terminal Helm runs in (`ORCA_TERMINAL_HANDLE`), else one long-lived "Helm sender" terminal Helm opened and recorded. Orca does not check `--from`, so the sender is a return address and nothing more. |
 | Trust prompt | When the host reports a prompt only a person can answer, `helm pending` lists it and the project's card shows it. Helm never answers another agent's menu. Helm already writes a trust entry for each Claude worktree it builds; an opt-in pre-trust beyond that is out of scope. |
 | Commander feedback | Recorded automatically as attributed but unverified steering, and promotable by the root. Neither form approves anything. |
@@ -103,12 +106,25 @@ yet, so its sessions record nothing.
    not sent as mail.
 5. The card mirror works: comment, status column, unread dot, set and
    cleared.
-6. `orca repo add` on a folder already registered returns the same entry.
+6. `orca repo add` on a path already registered returns the same entry.
    It does not unhide a hidden one, so Helm runs `orca repo unhide` for a
    folder it hid earlier.
 7. Terminal mail is not durable. After a terminal closes it cannot be
    woken, and sends fail with `terminal_not_found`. Helm's inbox must stay
    canonical.
+8. A Git project entry lists worktrees made outside Orca only when its
+   outside worktrees are shown (`repo set --external-worktree-visibility
+   show`; new entries inherit Orca's global default, hide). Then any
+   worktree Git knows is listed, wherever it lives, with its branch, and
+   `orca file diff --worktree <entry>` opens its changes. A worktree added
+   later is listed by the next `worktree list --repo`; a terminal placed in
+   it before that listing is refused with `selector_not_found`.
+9. A task worktree registered as a folder entry instead shows no branch and
+   sits apart from its project, so Helm does not use that route.
+10. `orca worktree rm` on such an entry runs `git worktree remove`: a clean
+    checkout is deleted (the branch kept), a dirty one refused without
+    `--force`, and its terminals end. When Helm removes the worktree
+    itself, the entry disappears from Orca and its terminals end.
 
 ## Adding a new host
 
