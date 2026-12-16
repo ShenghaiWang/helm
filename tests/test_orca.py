@@ -54,9 +54,19 @@ FAKE_ORCA = textwrap.dedent(
         n = state["n"]
         handle, tab = "term_%d" % n, tab or "tab_%d" % n
         state["terminals"][handle] = {{"incarnation": "inc_%d" % n, "worktree": worktree, "tab": tab,
-                                      "title": title, "command": command, "sent": [], "closed": False}}
-        return {{"terminal": {{"handle": handle, "incarnationId": "inc_%d" % n, "tabId": tab,
-                               "worktreeId": worktree}}}}
+                                      "title": title, "command": command, "sent": [], "closed": False,
+                                      "keep_open": "--keep-open" in args}}
+        return handle
+    # Reply shapes copied from Orca 1.4.311: `create` names the terminal with
+    # its incarnation; `split` names only the handle, tab and leaf.
+    def created(handle):
+        t = state["terminals"][handle]
+        terminal = {{"handle": handle, "incarnationId": t["incarnation"], "tabId": t["tab"],
+                     "paneKey": t["tab"] + ":leaf", "worktreeId": t["worktree"], "title": t["title"],
+                     "surface": "visible"}}
+        if os.environ.get("FAKE_ORCA_DROP_INCARNATION") == "1":
+            del terminal["incarnationId"]
+        return {{"terminal": terminal}}
     def find(handle):
         t = state["terminals"].get(handle)
         if t is None:
@@ -66,10 +76,11 @@ FAKE_ORCA = textwrap.dedent(
     if args[:1] == ["status"]:
         reply({{"runtime": {{"reachable": os.environ.get("FAKE_ORCA_DOWN") != "1", "appVersion": "9.9"}}}})
     if cmd == ("terminal", "create"):
-        reply(new_terminal(opt("--worktree"), opt("--title"), opt("--command")))
+        reply(created(new_terminal(opt("--worktree"), opt("--title"), opt("--command"))))
     if cmd == ("terminal", "split"):
         parent = find(opt("--terminal"))
-        reply(new_terminal(parent["worktree"], None, opt("--command"), parent["tab"]))
+        handle = new_terminal(parent["worktree"], parent["title"], opt("--command"), parent["tab"])
+        reply({{"split": {{"handle": handle, "tabId": parent["tab"], "paneRuntimeId": -1, "leafId": "leaf_" + handle}}}})
     if cmd == ("terminal", "show"):
         handle = opt("--terminal"); t = find(handle)
         reply({{"terminal": {{"handle": handle, "incarnationId": t["incarnation"], "orphaned": t["closed"],
@@ -193,7 +204,50 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
         # Each terminal starts in Helm's own directory, quoted for the shell.
         self.assertEqual(self.terminal(overview)["command"], "cd '/tmp/a b'")
         self.assertEqual(self.terminal(worker)["title"], "ticket A")
-        self.assertEqual(self.terminal(split)["tab"], self.terminal(worker)["tab"])
+        # Beside its ticket's terminal in Helm's grouping, but in an Orca tab
+        # of its own, so it never halves the terminal it was opened from.
+        self.assertEqual(self.ledger_tab(split), self.ledger_tab(worker))
+        self.assertNotEqual(self.terminal(split)["tab"], self.terminal(worker)["tab"])
+        self.assertEqual(self.terminal(split)["command"], "cd /tmp")
+
+    def test_a_second_agents_terminal_is_recorded_and_driveable(self) -> None:
+        tab = self.client.workspace_create("w")["result"]
+        lead = tab["root_pane"]["pane_id"]
+        split = self.client.pane_split(lead, "right", "/tmp/task")["result"]["pane"]["pane_id"]
+        self.client.pane_run(split, "echo worker")
+        self.assertEqual(self.terminal(split)["sent"], ["echo worker<enter>"])
+        self.assertTrue(self.client.pane_status(split)["result"]["pane"]["alive"])
+        self.client.tab_close(self.ledger_tab(lead))
+        self.assertTrue(self.terminal(split)["closed"])
+
+    def test_terminals_helm_opens_outlive_whoever_asked_for_them(self) -> None:
+        space = self.client.workspace_create("w")["result"]
+        split = self.client.pane_split(space["root_pane"]["pane_id"], "down", "/tmp")["result"]["pane"]["pane_id"]
+        for handle in (space["root_pane"]["pane_id"], split):
+            self.assertTrue(self.terminal(handle)["keep_open"], handle)
+
+    def test_a_terminal_whose_reply_cannot_be_recorded_is_closed_not_orphaned(self) -> None:
+        space = self.client.workspace_create("w")["result"]
+        lead = space["root_pane"]["pane_id"]
+        with mock.patch.dict(os.environ, {"FAKE_ORCA_DROP_INCARNATION": "1"}):
+            with self.assertRaises(HerdrUnavailable):
+                self.client.pane_split(lead, "right", "/tmp")
+        open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
+        self.assertEqual(open_terminals, [lead])
+        touched = {c[1] for c in self.calls() if lead in c and c[:2] != ["terminal", "create"]}
+        self.assertEqual(touched, {"show"})
+
+    def test_a_terminal_helm_cannot_write_down_is_closed_not_orphaned(self) -> None:
+        lead = self.client.workspace_create("w")["result"]["root_pane"]["pane_id"]
+        state_dir = self.client.state_dir
+        state_dir.chmod(0o500)
+        self.addCleanup(state_dir.chmod, 0o700)
+        with self.assertRaises(OSError):
+            self.client.pane_split(lead, "right", "/tmp")
+        open_terminals = [h for h, t in self.orca_state()["terminals"].items() if not t["closed"]]
+        self.assertEqual(open_terminals, [lead])
+        touched = {c[1] for c in self.calls() if lead in c and c[:2] != ["terminal", "create"]}
+        self.assertEqual(touched, {"show"})
 
     def test_no_call_can_take_focus_or_reach_beyond_one_terminal(self) -> None:
         space = self.client.workspace_create("w")["result"]
@@ -520,6 +574,29 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         terminal = self.orca_state()["terminals"][layout["pane_id"]]
         self.assertTrue(any("--config" in sent for sent in terminal["sent"]))
         self.assertTrue((self.coordinator.store.directory / "orca-terminals.json").exists())
+
+    def test_a_second_agent_on_a_ticket_launches_in_its_own_orca_tab(self) -> None:
+        root = self.repo("orca-ticket")
+        project = self.coordinator.register_project("Ticket", str(root), project_id="ticket")
+        adapter = self.adapter()
+        first, second = (
+            adapter.launch_task(
+                self.coordinator.create_task(project["id"], brief, ticket="TICKET-3", new=True)["id"],
+                [sys.executable, "-c", ""], wait=False,
+            )
+            for brief in ("one", "two")
+        )
+        workers = self.coordinator.store.load()["integrations"]["herdr"]["workers"]
+        a, b = workers[first["id"]], workers[second["id"]]
+        self.assertEqual(second["presentation"], "orca")
+        self.assertEqual(a["tab_id"], b["tab_id"])
+        terminals = self.orca_state()["terminals"]
+        self.assertNotEqual(terminals[a["pane_id"]]["tab"], terminals[b["pane_id"]]["tab"])
+        self.assertTrue(any("--config" in sent for sent in terminals[b["pane_id"]]["sent"]))
+        self.assertTrue(terminals[b["pane_id"]]["title"].startswith("author"), terminals[b["pane_id"]]["title"])
+        self.assertEqual(terminals[b["pane_id"]]["worktree"], terminals[a["pane_id"]]["worktree"])
+        # A split resizes the pane it splits, under a TUI already drawn there.
+        self.assertFalse(any(c[:2] == ["terminal", "split"] for c in self.calls()), self.calls())
 
     def test_an_unreachable_orca_launches_through_the_process_launcher(self) -> None:
         root = self.repo("orca-down")

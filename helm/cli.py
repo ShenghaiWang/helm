@@ -2829,18 +2829,44 @@ def _run_worker_on_pty(command: list[str], cwd: str, env: dict[str, str], log: A
     import fcntl
     import pty
     import select
-    import struct
+    import signal
     import termios
     import tty
 
     master, slave = pty.openpty()
-    with contextlib.suppress(OSError):
-        size = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
-        fcntl.ioctl(master, termios.TIOCSWINSZ, size)
-    process = subprocess.Popen(
-        command, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True
-    )
-    os.close(slave)
+
+    def copy_pane_size() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            size = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+
+    process: subprocess.Popen[bytes] | None = None
+
+    def pane_resized(_signum: int, _frame: Any) -> None:
+        # The pty is not the worker's controlling terminal, so resizing it
+        # signals no one: tell the worker once its terminal has the new size.
+        copy_pane_size()
+        if process is not None:
+            with contextlib.suppress(OSError):
+                process.send_signal(signal.SIGWINCH)
+
+    # Installed before the first copy, so a resize while the worker starts
+    # is not lost: the default action for SIGWINCH is to ignore it.
+    installed, previous_handler = False, None
+    with contextlib.suppress(ValueError):  # only the main thread may set one
+        previous_handler = signal.signal(signal.SIGWINCH, pane_resized)
+        installed = True
+    copy_pane_size()
+    try:
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True
+        )
+    except BaseException:
+        if installed:
+            signal.signal(signal.SIGWINCH, previous_handler or signal.SIG_DFL)
+        raise
+    finally:
+        os.close(slave)
 
     stdin_fd = sys.stdin.fileno()
     saved: Any = None
@@ -2884,6 +2910,8 @@ def _run_worker_on_pty(command: list[str], cwd: str, env: dict[str, str], log: A
             if process.poll() is not None and master not in readable:
                 break
     finally:
+        if installed:
+            signal.signal(signal.SIGWINCH, previous_handler or signal.SIG_DFL)
         if saved is not None:
             with contextlib.suppress(OSError, termios.error):
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
