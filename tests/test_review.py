@@ -3040,3 +3040,75 @@ class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
             log.write_text(line + "\n", encoding="utf-8")
             self.assertEqual(self.coordinator.worker_failures(reviewer["id"]), [], line)
             self.assertTrue(adapter._quota_refusal(reviewer["id"], 0), line)
+
+
+class AVerdictLandsWhileOtherRecordsAreArchivedTests(HelmTestCase):
+    """`helm task cleanup` archived another task's messages during a review wait;
+    the wait remembered a position in the message list, the reviewer's APPROVED
+    landed before that position, and every round read as no verdict."""
+
+    def _settled_neighbour(self) -> dict:
+        root = self.repo("neighbour")
+        project = self.coordinator.register_project("Neighbour", str(root), project_id="neighbour")
+        task = self.coordinator.create_task(project["id"], "something finished")
+        self.coordinator.launch_worker(task["id"], [sys.executable, "-c", ""])
+        self.coordinator.cleanup_task(task["id"], delete_branch=True)
+        return task
+
+    def _reviewer(self) -> tuple[HerdrAdapter, dict]:
+        root = self.repo("reviewed")
+        project = self.coordinator.register_project("Reviewed", str(root), project_id="reviewed")
+        task = self.coordinator.create_task(project["id"], "the change")
+        self.coordinator.prepare_external_worker(task["id"], [sys.executable, "-c", ""])
+        review = self.coordinator.create_task(
+            project["id"], "review it", role="reviewer", reviews=task["id"], read_only=True
+        )
+        reviewer = self.coordinator.prepare_external_worker(review["id"], [sys.executable, "-c", ""])
+        return HerdrAdapter(self.coordinator, FakeHerdr()), reviewer
+
+    def _wait_while(self, adapter: HerdrAdapter, reviewer: dict, during) -> dict | None:
+        after = adapter._message_count()
+        once = iter([True])
+        with mock.patch(
+            "helm.herdr.time.sleep", side_effect=lambda _s: next(once, False) and during()
+        ):
+            return adapter._await_terminal(
+                reviewer["id"], after=after, timeout=0.5, poll=0.0, watch_session=True,
+            )
+
+    def test_a_verdict_recorded_after_an_archive_shrinks_the_log_is_seen(self) -> None:
+        neighbour = self._settled_neighbour()
+        adapter, reviewer = self._reviewer()
+
+        def archive_then_approve() -> None:
+            before = len(self.coordinator.store.load()["messages"])
+            self.assertEqual(self.coordinator.archive_tasks()["archived"], [neighbour["id"]])
+            self.assertLess(len(self.coordinator.store.load()["messages"]), before)
+            self.coordinator.record_worker_message(reviewer["id"], "result", "APPROVED")
+
+        outcome = self._wait_while(adapter, reviewer, archive_then_approve)
+        self.assertEqual((outcome or {}).get("kind"), "result")
+        self.assertEqual(outcome["text"], "APPROVED")
+
+    def test_a_reviewer_that_reported_and_ended_is_not_read_as_silent(self) -> None:
+        """The real run: the reviewer sent APPROVED, its session completed, and
+        Helm recorded "ended (completed) without reporting a verdict"."""
+        neighbour = self._settled_neighbour()
+        adapter, reviewer = self._reviewer()
+
+        def archive_approve_and_end() -> None:
+            self.coordinator.archive_tasks([neighbour["id"]])
+            self.coordinator.record_worker_message(reviewer["id"], "result", "APPROVED")
+            with self.coordinator.store.locked() as data:
+                data["workers"][reviewer["id"]]["status"] = "completed"
+
+        outcome = self._wait_while(adapter, reviewer, archive_approve_and_end)
+        self.assertEqual((outcome or {}).get("kind"), "result")
+        self.assertEqual(adapter._verdict_for_outcome(outcome), "approved")
+
+    def test_an_earlier_rounds_verdict_is_still_not_this_rounds(self) -> None:
+        adapter, reviewer = self._reviewer()
+        self.coordinator.record_worker_message(reviewer["id"], "result", "CHANGES_REQUESTED: old")
+        with self.coordinator.store.locked() as data:
+            data["workers"][reviewer["id"]]["status"] = "running"
+        self.assertIsNone(self._wait_while(adapter, reviewer, lambda: None))
