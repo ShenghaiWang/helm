@@ -195,3 +195,56 @@ def busy_child(
     if busiest is None:
         return None
     return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)
+
+
+def _command_of(pid: int) -> str | None:
+    """The command line `pid` runs, or None when it is gone or unreadable."""
+    try:
+        command = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return command or None
+
+
+def _process_tree(root: int, known: frozenset[int] = frozenset()) -> tuple[set[int], set[int]] | None:
+    """The processes `root` started, as (every pid seen, the ones still running).
+
+    A pid belongs when it is `root`, a child of a member, or in a process
+    group a member leads. Parentage alone loses a process the moment its
+    parent dies and init adopts it; the group alone misses a tool command an
+    agent runs in a session of its own, as Claude Code runs its Bash tool. So
+    both, and `known` carries an earlier pass's members forward, because the
+    runner a stop signals first is the parent the next pass can no longer
+    see. Nothing outside that lineage is ever named. None when the process
+    table cannot be read.
+    """
+    try:
+        listing = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,pgid=,stat="],
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: list[tuple[int, int, int, str]] = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and all(field.isdigit() for field in fields[:3]):
+            table.append((int(fields[0]), int(fields[1]), int(fields[2]), fields[3]))
+    members = set(known) | {root}
+    grew = True
+    while grew:
+        grew = False
+        for pid, ppid, pgid, _ in table:
+            if pid > 1 and pid not in members and (ppid in members or pgid in members):
+                members.add(pid)
+                grew = True
+    running = {pid for pid, _, _, stat in table if pid in members and not stat.startswith("Z")}
+    return members, running

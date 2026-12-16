@@ -19,7 +19,7 @@ from typing import Any
 
 from ..errors import HelmError, SafetyError
 from ..paths import _write_private_text, _private_dir, turn_queue_lock, turns_runner_lock_held
-from ..processes import _process_parents, _scan_worker_pid
+from ..processes import _command_of, _process_parents, _process_tree, _scan_worker_pid
 from ..values import _safe_text, new_id, now
 from .. import costs
 
@@ -585,7 +585,7 @@ class WorkersMixin:
                 # later, which took the process with it unrecorded, and the
                 # cleanup that followed refused the task with the very command
                 # that had just been run.
-                signalled = self._terminate_process(worker.get("pid"), grace=grace)
+                signalled = self._terminate_process(worker, grace=grace)
             if not self._pid_alive(worker.get("pid")):
                 self._record_worker_exit(worker, stopped=True, signalled=signalled)
             worker["signalled"] = signalled
@@ -618,7 +618,7 @@ class WorkersMixin:
                         settled = self.poll_worker(worker_id)
                         settled["signalled"] = False
                         return settled
-        signalled = self._terminate_process(worker.get("pid"), grace=grace)
+        signalled = self._terminate_process(worker, grace=grace)
         # Record the exit here, which is what `_session_still_live` reads
         # before `helm task cleanup` will touch a worktree. Its docstring
         # already said stopping "records the exit this looks for" -- it did
@@ -661,34 +661,67 @@ class WorkersMixin:
                 + "\n",
             )
 
-    def _terminate_process(self, pid: Any, *, grace: float | None = None) -> bool:
-        """Ask a process to exit, then insist. False when there was none.
+    def _terminate_process(self, worker: dict[str, Any], *, grace: float | None = None) -> bool:
+        """End a worker's process and everything it started: ask, then insist.
 
-        A worker hosted in a Herdr pane has no pid Helm owns; closing its tab
-        is the adapter's job, and this reporting False is how the caller knows
-        the record was settled without a process being touched.
+        False when there was nothing to end. A worker hosted in a Herdr pane
+        has no pid Helm owns; closing its tab is the adapter's job, and this
+        reporting False is how the caller knows the record was settled
+        without a process being touched.
+
+        Signalling the runner alone is what let a stopped agent finish its
+        work and push a result: the runner died on SIGTERM without passing it
+        on, init adopted the agent, and the stop was recorded over a session
+        that carried on. So the whole tree `_process_tree` names is asked,
+        then killed, and this raises rather than return while any of it
+        still runs, because the caller writes "stopped" next.
+
+        A live pid whose command does not carry this worker's state path is
+        not this worker's any more: the OS handed a settled worker's number
+        to something else, and walking its tree would kill a stranger's.
         """
-        if not isinstance(pid, int) or pid <= 0:
+        pid = worker.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
             return False
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
+        command = _command_of(pid)
+        if command is not None and str(self.store.directory / "workers" / worker["id"]) not in command:
             return False
+        seen: frozenset[int] = frozenset()
+
+        def still_running() -> set[int]:
+            nonlocal seen
+            tree = _process_tree(pid, seen)
+            if tree is None:
+                return set() if self._reaped(pid) else {pid}
+            members, running = tree
+            seen = frozenset(members)
+            return running
+
+        def send(sig: int, pids: set[int]) -> None:
+            for member in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(member, sig)
+
+        alive = still_running()
+        if not alive:
+            return False
+        send(signal.SIGTERM, alive)
         deadline = time.monotonic() + (
             self.STOP_GRACE_SECONDS if grace is None else max(0.0, grace)
         )
-        while time.monotonic() < deadline:
-            if self._reaped(pid):
-                return True
+        while alive and time.monotonic() < deadline:
             time.sleep(0.1)
-        with contextlib.suppress(OSError, ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-        # Give the kill a moment to land so the record is not written while
-        # the process is still visibly alive.
-        for _ in range(20):
-            if self._reaped(pid):
-                break
+            alive = still_running()
+        deadline = time.monotonic() + 2.0
+        while alive and time.monotonic() < deadline:
+            send(signal.SIGKILL, alive)
             time.sleep(0.05)
+            alive = still_running()
+        if alive:
+            raise HelmError(
+                f"could not stop pid(s) {sorted(alive)} started for pid {pid}; "
+                "they survived SIGKILL, so the stop is not recorded."
+            )
         return True
 
     @staticmethod

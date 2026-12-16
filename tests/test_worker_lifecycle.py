@@ -1448,7 +1448,12 @@ class ProviderWorkersDieTooTests(HelmTestCase):
         herdr = FakeHerdr()
         adapter = HerdrAdapter(self.coordinator, herdr)
         worker = adapter.launch_task(task["id"], [sys.executable, "-c", ""], wait=False)
-        agent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        # An adopted agent carries its worker's state path in argv; that is
+        # how `_scan_worker_pid` found it and how stop knows it is still ours.
+        worker_dir = self.coordinator.store.directory / "workers" / worker["id"]
+        agent = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", str(worker_dir)]
+        )
         self.addCleanup(lambda: (agent.kill(), agent.wait()))
         with self.state.locked() as data:
             data["workers"][worker["id"]]["pid"] = agent.pid
