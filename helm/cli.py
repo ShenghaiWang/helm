@@ -984,6 +984,15 @@ def _print_project_status(status: dict[str, Any]) -> None:
         print("  situation:")
         for entry in status["situation"]:
             print(f"    {entry['at'][:10]} {entry['text']}")
+    if status.get("feedback"):
+        print("  typed into a worker's session (steering, never an approval):")
+        for entry in status["feedback"]:
+            who = "you (accepted)" if entry.get("author") == "commander" else "unverified"
+            first = (entry["text"].strip().splitlines() or [""])[0][:100]
+            print(
+                f"    {entry['at'][:10]} {entry['id']} [{who}] {first} "
+                f"(task={entry.get('task_id')} tip={str(entry.get('tip') or '')[:10]})"
+            )
     if status["unmerged"]:
         print("  unmerged:")
         for entry in status["unmerged"]:
@@ -2032,6 +2041,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="send even though this worker was answered moments ago (two drivers racing)",
     )
 
+    feedback_hook = worker_commands.add_parser(
+        "feedback",
+        help=(
+            "the worker's prompt hook: record the prompt on stdin as unverified "
+            "pane input on its task; prints nothing"
+        ),
+    )
+    feedback_hook.add_argument("worker_id")
+
     inbox = worker_commands.add_parser(
         "inbox",
         help=(
@@ -2646,6 +2664,17 @@ def _build_parser() -> argparse.ArgumentParser:
     repair_hold.add_argument(
         "--note", default="", help="why it is being repaired; recorded on the task"
     )
+
+    feedback = commands.add_parser(
+        "feedback",
+        help="pane input typed into a worker's session: steering, never authority",
+    )
+    feedback_commands = feedback.add_subparsers(dest="feedback_command", required=True)
+    feedback_accept = feedback_commands.add_parser(
+        "accept",
+        help="commander: mark one pane-input record as your own words (still not an approval)",
+    )
+    feedback_accept.add_argument("feedback_id")
 
     gate = commands.add_parser(
         "gate",
@@ -3434,6 +3463,20 @@ def _relabel_leads_named_by(coordinator: Coordinator, task: dict[str, Any]) -> N
                 HerdrAdapter(coordinator).relabel_worker(worker["id"])
 
 
+def _launch_mode(worker: dict[str, Any], fallback: str) -> str:
+    """Where a launched worker is shown, and why when it is not the session's host."""
+    if worker.get("execution") == "herdr":
+        return worker.get("presentation") or "herdr"
+    note = worker.get("presentation_note")
+    return f"process; {note}" if note else fallback
+
+
+def _print_presentation_note(worker: dict[str, Any] | None) -> None:
+    note = (worker or {}).get("presentation_note")
+    if note:
+        print(f"  {note}")
+
+
 def _ensure_foreman(
     coordinator: Coordinator,
     project_id: str,
@@ -3494,6 +3537,7 @@ def _ensure_foreman(
         f"{_glyph_for(coordinator, project_id)} {project_id} appointed task lead "
         f"{started['worker']['id']} ({source})"
     )
+    _print_presentation_note(started.get("worker"))
     return started
 
 
@@ -3788,6 +3832,9 @@ _INBOX_DELIVERY_WORDS = {
     "unconfirmed": "in its inbox; a pointer line was typed but nothing took it -- "
                    "it prints on the worker's next helm command",
     "unreachable": "in its inbox only; no session reachable",
+    "pinged": "in its inbox; its host delivered a wake pointing at it",
+    "held": "in its inbox; its host holds the wake while the session is at a prompt "
+            "or not yet taking input, and delivers it when it is",
     "turned": "queued as the prompt of its next turn",
     "turn-stranded": "NOT started: it is in its inbox, but no turn will run it",
 }
@@ -3847,7 +3894,8 @@ def _print_agent_inbox(coordinator: Coordinator, args: argparse.Namespace) -> No
     marked read here because the output goes to the same session that runs
     the command: the reader is the caller.
     """
-    if args.command == "worker" and getattr(args, "worker_command", None) == "inbox":
+    if args.command == "worker" and getattr(args, "worker_command", None) in {"inbox", "feedback"}:
+        # The prompt hook's stdout joins the prompt; it must stay silent.
         return
     marked = os.environ.get("HELM_WORKER_ID", "").strip()
     if not marked:
@@ -3947,6 +3995,9 @@ _ROOT_ONLY_COMMANDS = frozenset({
     # the commander's confirmation itself, so a foreman proposing it can
     # never also be the one who decides it.
     ("gate", "decide"),
+    # Pane input was typed where anyone could type. Saying it was the
+    # commander is the commander's call, never an agent's.
+    ("feedback", "accept"),
     ("authority", None),
     ("learning", "approve"),
     ("learning", "reject"),
@@ -4100,11 +4151,7 @@ def _cmd_run(ctx: _Context, args: argparse.Namespace) -> int | None:
         worker = HerdrAdapter(coordinator).launch_task(
             task["id"], args.worker_command_text, wait=not args.asynchronous
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "process fallback (Herdr unavailable)"
-        )
+        mode = _launch_mode(worker, "process fallback (Herdr unavailable)")
     else:
         worker = coordinator.launch_worker(
             task["id"], args.worker_command_text, wait=not args.asynchronous
@@ -4555,6 +4602,7 @@ def _cmd_worker(ctx: _Context, args: argparse.Namespace) -> int | None:
             f"pid={worker.get('pid')} agent={worker.get('agent_id', 'default')} "
             f"reason={worker.get('agent_reason', '')}"
         )
+        _print_presentation_note(worker)
     elif args.worker_command == "round":
         adapter = HerdrAdapter(coordinator)
         data = coordinator.store.load()
@@ -4852,6 +4900,15 @@ def _cmd_worker(ctx: _Context, args: argparse.Namespace) -> int | None:
             "  Nothing was authorized and nothing is spent. Ask again when the "
             "work is in a state worth deciding about."
         )
+    elif args.worker_command == "feedback":
+        # A hook must never block or alter the prompt it observes: whatever
+        # happens here, it prints nothing and exits 0.
+        with contextlib.suppress(Exception):
+            payload = json.loads(sys.stdin.read() or "{}")
+            prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            if isinstance(prompt, str):
+                coordinator.record_pane_feedback(args.worker_id, prompt)
+        return 0
     elif args.worker_command == "inbox":
         identity = coordinator.caller_identity()
         worker_id = args.worker_id or identity["worker_id"]
@@ -5092,11 +5149,7 @@ def _cmd_herdr(ctx: _Context, args: argparse.Namespace) -> int | None:
             domain=args.domain,
             agent=args.agent,
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "terminal fallback"
-        )
+        mode = _launch_mode(worker, "terminal fallback")
         _ensure_foreman(
             coordinator, worker["project_id"],
             ticket=_ticket_of_task(coordinator, worker.get("task_id")),
@@ -5418,6 +5471,25 @@ def _cmd_pending(ctx: _Context, args: argparse.Namespace) -> int | None:
             f"{_when_label(stamp)} {glyph} {item['kind']} {who}: {first[:100]}",
             f"{glyph} {item['kind']} {who}: {first}",
         ))
+    # A worker whose host says it sits at a prompt only a person can answer
+    # (a folder-trust question, for one). Helm never answers another agent's
+    # menu, so this is the commander's. Derived from the host each time, so
+    # it leaves the list the moment the prompt is gone; the same pass keeps
+    # each project's card in the host in step with what waits here.
+    blocked: list[dict[str, Any]] = []
+    # Any failure in a host is the host's: this command must never fail.
+    with contextlib.suppress(Exception), contextlib.redirect_stdout(io.StringIO()):
+        adapter = HerdrAdapter(coordinator)
+        blocked = adapter.blocked_at_prompt()
+        adapter.mirror_attention(blocked)
+    for item in blocked:
+        glyph = _glyph_for(coordinator, item["project_id"]) if item["project_id"] else " "
+        line = (
+            f"{glyph} {item['project_id']} — {item['name']} is waiting at a prompt "
+            f"that needs you ({item['reason']}). Helm won't answer another agent's "
+            "menu, so open its terminal and choose there."
+        )
+        entries.append(("", f"{_when_label('')} {line}", line))
     for item in coordinator.open_action_items(None):
         if item.get("kind") not in BLOCKING_GATE_KINDS:
             continue
@@ -5956,6 +6028,7 @@ def _cmd_route(ctx: _Context, args: argparse.Namespace) -> int | None:
             hand_off=True,
         )
         foreman = started["worker"]
+        _print_presentation_note(foreman)
     else:
         existing = coordinator.foreman_for(args.project_id)
         if existing is None:
@@ -6110,11 +6183,7 @@ def _cmd_foreman(ctx: _Context, args: argparse.Namespace) -> int | None:
         worker = HerdrAdapter(coordinator).launch_task(
             task["id"], args.worker_command_text, wait=False
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "process fallback (Herdr unavailable)"
-        )
+        mode = _launch_mode(worker, "process fallback (Herdr unavailable)")
     else:
         worker = coordinator.launch_worker(
             task["id"], args.worker_command_text, wait=False
@@ -6244,6 +6313,7 @@ def _cmd_approval(ctx: _Context, args: argparse.Namespace) -> int | None:
             "typed": "delivered: the session took it",
             "turned": "queued as the prompt its next turn opens with",
             "nudged": "queued; the session was pointed at its inbox",
+            "pinged": "queued; its host delivered a wake pointing at its inbox",
             "watched": "queued; a live watch on its inbox will wake it",
         }.get(str(delivered), "NOT delivered")
         print(
@@ -6349,6 +6419,17 @@ def _cmd_approval(ctx: _Context, args: argparse.Namespace) -> int | None:
         )
     else:
         _print_approval_grants(coordinator, include_revoked=args.include_revoked)
+    return 0
+
+
+def _cmd_feedback(ctx: _Context, args: argparse.Namespace) -> int | None:
+    coordinator = ctx.coordinator
+    if args.feedback_command == "accept":
+        record = coordinator.accept_feedback(args.feedback_id)
+        print(
+            f"Accepted {record['id']} on task {record.get('task_id')} as your own words. "
+            "It steers the work; it approves nothing."
+        )
     return 0
 
 
@@ -6569,6 +6650,7 @@ _COMMANDS: dict[str, Callable[[_Context, argparse.Namespace], int | None]] = {
     "tail": _cmd_tail,
     "approval": _cmd_approval,
     "gate": _cmd_gate,
+    "feedback": _cmd_feedback,
     "authority": _cmd_authority,
     "review": _cmd_review,
     "inspect": _cmd_inspect,

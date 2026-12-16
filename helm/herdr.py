@@ -18,8 +18,9 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Sequence
 
+from .hosts import WorkbenchHost
 from .naming import task_name, ticket_of
 from .paths import remove_tree, turns_runner_lock_held
 from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy, spill_text
@@ -89,41 +90,14 @@ class HerdrNotFound(HerdrUnavailable):
 DEFAULT_WAIT_TIMEOUT = 5.0
 
 
+def _host_name(presentation: Any) -> str:
+    """How the commander knows a host. Records from before hosts were named are Herdr's."""
+    return {"herdr": "Herdr", "hc": "hc", "orca": "Orca"}.get(str(presentation or "herdr"), str(presentation))
+
+
 def _explicit_presentation() -> str:
     """`HELM_PRESENTATION`: herdr, hc, orca or process; empty means detect."""
     return os.environ.get("HELM_PRESENTATION", "").strip().lower()
-
-
-class HerdrClient(Protocol):
-    """Small transport boundary used by :class:`HerdrAdapter` and its tests."""
-
-    def available(self) -> bool: ...
-
-    def workspace_get(self, workspace_id: str) -> dict[str, Any]: ...
-
-    def workspace_create(self, label: str, cwd: str | None = None) -> dict[str, Any]: ...
-
-    def tab_create(self, workspace_id: str, label: str, cwd: str) -> dict[str, Any]: ...
-
-    def workspace_rename(self, workspace_id: str, label: str) -> dict[str, Any]: ...
-
-    def tab_rename(self, tab_id: str, label: str) -> dict[str, Any]: ...
-
-    def pane_run(self, pane_id: str, command: str) -> dict[str, Any]: ...
-
-    def pane_send_text(self, pane_id: str, text: str) -> dict[str, Any]: ...
-
-    def pane_send_keys(self, pane_id: str, keys: str) -> dict[str, Any]: ...
-
-    def pane_status(self, pane_id: str) -> dict[str, Any]: ...
-
-    def tab_close(self, tab_id: str) -> dict[str, Any]: ...
-
-    def workspace_close(self, workspace_id: str) -> dict[str, Any]: ...
-
-    # Optional: a client without these keeps one tab per worker.
-    #   pane_split(pane_id, direction, cwd) -> {"result": {"pane": {...}}}
-    #   pane_close(pane_id); pane_rename(pane_id, label)
 
 
 class SubprocessHerdrClient:
@@ -635,7 +609,7 @@ class HcHerdrClient:
         return {}
 
 
-def default_client() -> HerdrClient:
+def default_client() -> WorkbenchHost:
     """The presentation client this session should use.
 
     An explicit `HELM_PRESENTATION` (herdr, hc, orca, process) wins. Otherwise
@@ -924,7 +898,7 @@ class HerdrAdapter:
     # spawning a worker never moves the user away from what they were doing.
     COORDINATOR_LABEL = "Helm Coordinator · all projects · stable IDs and colors"
 
-    def __init__(self, coordinator: Coordinator, client: HerdrClient | None = None):
+    def __init__(self, coordinator: Coordinator, client: WorkbenchHost | None = None):
         self.coordinator = coordinator
         self.client = client or default_client()
         bind = getattr(self.client, "bind_state", None)
@@ -1310,8 +1284,9 @@ class HerdrAdapter:
         existing = state["projects"].get(project["id"])
         if existing is not None and self._mine(existing) is None:
             raise HerdrUnavailable(
-                f"project {project['id']}'s space is in {existing.get('presentation')}, "
-                f"not {self.presentation}"
+                "shown without a terminal: this project's space lives in "
+                f"{_host_name(existing.get('presentation'))}, not "
+                f"{_host_name(self.presentation)}"
             )
         if existing is not None:
             self._owned(existing, f"workspace for project {project['id']}")
@@ -1362,6 +1337,11 @@ class HerdrAdapter:
         on the project's row. A client that predates the argument still works;
         the directory is presentation, never isolation.
         """
+        if getattr(self.client, "places_in_home", False):
+            # A host that places terminals only in a folder it knows (Orca)
+            # gets the project's own Helm worktree folder: one entry per project.
+            home = self.coordinator.store.directory / "worktrees" / project["id"]
+            return self.client.workspace_create(label, str(project["root"]), home=str(home))
         try:
             return self.client.workspace_create(label, str(project["root"]))
         except TypeError:
@@ -1612,8 +1592,19 @@ class HerdrAdapter:
         *,
         domain: str | None = None,
         agent: str | None = None,
+        why: str = "",
     ) -> dict[str, Any]:
-        return self.coordinator.launch_worker(task_id, command, wait=wait, domain=domain, agent=agent)
+        worker = self.coordinator.launch_worker(task_id, command, wait=wait, domain=domain, agent=agent)
+        if why:
+            # The session has a host but this worker is not in it. Said on the
+            # record and in the output, so nobody looks for a terminal that
+            # was never opened.
+            with self.coordinator.store.locked() as data:
+                record = data.get("workers", {}).get(worker["id"])
+                if record is not None:
+                    record["presentation_note"] = why
+            worker = {**worker, "presentation_note": why}
+        return worker
 
     def launch_task(
         self,
@@ -1646,9 +1637,12 @@ class HerdrAdapter:
                 raise HelmError(f"unknown project: {task['project_id']}")
             project_id = project["id"]
             project_layout = self._ensure_project_workspace(project)
-        except HerdrUnavailable:
+        except HerdrUnavailable as exc:
             self._remove_provisional_layouts(project_id=project_id)
-            return self._fallback(task_id, command, wait, domain=domain, agent=agent)
+            why = str(exc)
+            if not why.startswith("shown without a terminal"):
+                why = f"shown without a terminal: {self.presentation} could not open it ({why})"
+            return self._fallback(task_id, command, wait, domain=domain, agent=agent, why=why)
         except HelmError:
             self._remove_provisional_layouts(project_id=project_id)
             raise
@@ -4448,6 +4442,9 @@ class HerdrAdapter:
             # a typed line would be a second copy landing at a worse moment.
             self.last_wake_outcome = "watched"
             return "watched"
+        native = getattr(self.client, "wake", None)
+        if native is not None:
+            return self._native_wake(native, worker_id, pane, text, note)
         status = self._agent_status(pane, worker_id)
         if status == "blocked":
             # A dialog is up. Enter would answer the dialog, not deliver this.
@@ -4464,7 +4461,11 @@ class HerdrAdapter:
         # into a redrawing TUI interleaves with it character by character and
         # the pane stops being evidence of anything.
         inline = idle and len(text) <= self.INLINE_MESSAGE_LIMIT
-        send_text(pane, text if inline else self._pointer_line(worker_id, text, note))
+        typed = text if inline else self._pointer_line(worker_id, text, note)
+        # Helm's own words, so the prompt hook does not file them as a person's.
+        with contextlib.suppress(HelmError, OSError):
+            self.coordinator.note_helm_input(worker_id, typed)
+        send_text(pane, typed)
         # A pause before Enter: sent immediately, the newline races the text.
         time.sleep(self.ANSWER_SETTLE_SECONDS)
         for _attempt in range(self.SUBMIT_ATTEMPTS):
@@ -4488,6 +4489,97 @@ class HerdrAdapter:
         # prints it, which is what `pending` watches for.
         self.last_wake_outcome = "unconfirmed"
         return ""
+
+    def _native_wake(
+        self, wake: Callable[[str, str], str], worker_id: str, pane: str, text: str,
+        note: Path | None,
+    ) -> str:
+        """Wake through the host's own delivery instead of typing.
+
+        Returns `pinged` when the host accepted the pointer for the agent;
+        `held` (returned as "") when the host queued it because the session
+        is at a prompt that needs a person or cannot be verified to take
+        input. Either way the note stays unread until the worker reads it.
+        """
+        notice = str(getattr(self.client, "WAKE_NOTICE", "") or "")
+        if notice:
+            # The host types its own one-line notice; it is not a person's.
+            with contextlib.suppress(HelmError, OSError):
+                self.coordinator.note_helm_input(worker_id, notice, prefix=True)
+        try:
+            outcome = wake(pane, self._pointer_line(worker_id, text, note))
+        except HerdrUnavailable:
+            self.last_wake_outcome = "unreachable"
+            return ""
+        self.last_wake_outcome = outcome
+        return outcome if outcome == "pinged" else ""
+
+    def blocked_at_prompt(self) -> list[dict[str, Any]]:
+        """Running workers on this host whose agent sits at a prompt for a person.
+
+        Only a host that names the reason (Orca's `agent-trust-workspace`,
+        for one) is asked; Helm never answers such a prompt itself.
+        """
+        if not getattr(self.client, "wake", None) or not self.client.available():
+            return []
+        data = self.coordinator.store.load()
+        layouts = self._herdr_state(data)["workers"]
+        found = []
+        for worker_id, worker in data.get("workers", {}).items():
+            layout = self._mine(layouts.get(worker_id))
+            if worker.get("status") != "running" or not layout or not layout.get("pane_id"):
+                continue
+            try:
+                reply = self.client.pane_status(layout["pane_id"])
+            except HerdrUnavailable:
+                continue
+            pane = ((reply or {}).get("result") or {}).get("pane") or {}
+            reason = str(pane.get("blocked_reason") or "")
+            if not reason:
+                continue
+            task = data.get("tasks", {}).get(worker.get("task_id")) or {}
+            found.append({
+                "worker_id": worker_id,
+                "project_id": worker.get("project_id"),
+                "task_id": worker.get("task_id"),
+                "name": task_name(task, fallback=worker_id),
+                "reason": reason,
+            })
+        return found
+
+    def mirror_attention(self, blocked: list[dict[str, Any]] | None = None) -> None:
+        """Show what waits on the commander on each project's card in the host.
+
+        Derived from the record every time, so a card clears itself once its
+        question is answered or its prompt is gone. Only spaces this host
+        holds, and only a host with `mirror_status`.
+        """
+        mirror = getattr(self.client, "mirror_status", None)
+        if mirror is None or not self.client.available():
+            return
+        if blocked is None:
+            blocked = self.blocked_at_prompt()
+        data = self.coordinator.store.load()
+        for project_id, layout in self._herdr_state(data)["projects"].items():
+            if self._mine(layout) is None or not layout.get("workspace_id"):
+                continue
+            lines = [
+                f"{item['name']} is at a prompt that needs you ({item['reason']})"
+                for item in blocked if item["project_id"] == project_id
+            ]
+            with contextlib.suppress(HelmError, OSError):
+                lines += [
+                    f"{item.get('name') or item.get('worker_id')} asks: "
+                    + self._message_gist(str(item.get("text") or ""))
+                    for item in self.coordinator.open_escalations(project_id)
+                    if not item.get("authorized_at")
+                ]
+            text = ""
+            if lines:
+                more = f" (+{len(lines) - 1} more)" if len(lines) > 1 else ""
+                text = f"Helm: {lines[0]}{more}"
+            with contextlib.suppress(HerdrUnavailable):
+                mirror(layout["workspace_id"], text)
 
     #: How long `answer_worker` watches for an idle turns runner to take the
     #: prompt it just queued. A live runner checks its queue every

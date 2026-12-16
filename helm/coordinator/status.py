@@ -471,6 +471,9 @@ class StatusMixin:
             ],
             "situation": [e for e in status["situation"] if not e.get("superseded_by")],
             "pending_requests": self.pending_foreman_requests(project_id, data=data),
+            # Typed into a worker's session by someone. Steering only: an
+            # unverified record, or one the root accepted, decides nothing.
+            "feedback": self.project_feedback(project_id),
             "evidence": list(pruned.values()),
             "history_entries": len(status["history"]),
         }

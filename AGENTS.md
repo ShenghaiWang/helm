@@ -112,7 +112,11 @@ and [docs/worker-protocol.md](docs/worker-protocol.md).
   detects the host it runs inside (`HERDR_ENV=1` with `herdr`, or an Orca
   terminal that reaches a running Orca); `HELM_PRESENTATION` names one
   outright. Without one the coordinator still delegates through the core
-  process launcher and says presentation was unavailable. See
+  process launcher and says presentation was unavailable. A host presents,
+  wakes and mirrors; it never carries authority. Text typed into a worker's
+  session is recorded as unverified pane input, which only `helm feedback
+  accept` at the root marks as yours, and even then it approves nothing. See
+  [docs/workbench-hosts.md](docs/workbench-hosts.md),
   [docs/herdr.md](docs/herdr.md) and [docs/orca.md](docs/orca.md).
 - **Routing is one hand-off.** `helm route <project-id> "<text>"` makes sure a
   lead is live for the request, pushes it in, and returns. `--ticket` reaches
