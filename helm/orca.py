@@ -44,6 +44,8 @@ FORBIDDEN_COMMANDS = frozenset({
     ("open",), ("terminal", "switch"), ("terminal", "focus"), ("repo", "rm"),
     ("agent", "launch"), ("worktree", "create"), ("worktree", "rm"),
 })
+#: Flags whose next argument is free text, never itself a flag.
+VALUE_FLAGS = frozenset({"--text", "--body", "--comment", "--title", "--command", "--subject"})
 #: Commands that change Orca's own records. Each is allowed only on a folder
 #: Helm registered itself: see `OrcaClient._guard`.
 GUARDED_COMMANDS = frozenset({
@@ -82,6 +84,9 @@ class OrcaClient:
     presentation = "orca"
     drives_a_terminal = True
     places_in_home = True
+    #: Orca types its own one-line notice when it delivers a wake, telling the
+    #: agent to run this. A short prompt carrying it is the host's, not a person's.
+    WAKE_NOTICE = "orca orchestration check"
     CALL_TIMEOUT = 30.0
     RETRY_SECONDS = 3.0
     STATUS_WAIT_MS = "200"
@@ -147,7 +152,8 @@ class OrcaClient:
         tolerate: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         args = list(args)
-        if FORBIDDEN_FLAGS.intersection(args) or any(
+        options = [a for i, a in enumerate(args) if i == 0 or args[i - 1] not in VALUE_FLAGS]
+        if FORBIDDEN_FLAGS.intersection(a.split("=", 1)[0] for a in options) or any(
             tuple(args[: len(c)]) == c for c in FORBIDDEN_COMMANDS
         ):
             raise HerdrUnavailable(f"refusing Orca command {' '.join(args[:2])!r}")
@@ -249,7 +255,14 @@ class OrcaClient:
         with lock_path.open("a+", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
-                ledger = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                try:
+                    ledger = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                except ValueError as exc:
+                    # Never rewrite a ledger Helm cannot read: it is the only
+                    # record of what Helm owns in Orca.
+                    raise HerdrUnavailable(f"the Orca ledger {path} is unreadable: {exc}") from exc
+                if not isinstance(ledger, dict):
+                    raise HerdrUnavailable(f"the Orca ledger {path} is not a JSON object")
                 ledger.setdefault("panes", {})
                 ledger.setdefault("homes", {})
                 before = json.dumps(ledger, sort_keys=True)
@@ -397,12 +410,17 @@ class OrcaClient:
         sender = self._read_ledger().get("sender") or {}
         if sender.get("home") == home:
             self._close_sender()
-        if record.get("mirror"):
+        cleared = not record.get("mirror")
+        if not cleared:
             with contextlib.suppress(HerdrUnavailable):
                 self._set_card(record, "")
+                cleared = True
         self._call(["repo", "hide", "--repo", f"id:{record['repo_id']}"])
         with self._ledger() as ledger:
-            ledger["homes"].setdefault(home, {}).update({"hidden": True, "mirror": ""})
+            entry = ledger["homes"].setdefault(home, {})
+            entry["hidden"] = True
+            if cleared:
+                entry["mirror"] = ""
 
     # -- creation ----------------------------------------------------------
 

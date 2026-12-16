@@ -42,6 +42,9 @@ class FeedbackMixin:
     HELM_INPUT_FILE = "helm-input.json"
     HELM_INPUT_KEPT = 64
     HELM_INPUT_TTL_SECONDS = 24 * 3600.0
+    #: A host's own wake notice is one short line; a longer prompt that
+    #: quotes the phrase is a person's and is recorded.
+    HOST_NOTICE_LIMIT = 400
     FEEDBACK_TEXT_LIMIT = 4000
     FEEDBACK_KEPT_PER_TASK = 50
     #: Shown per project in `helm project status`, newest last.
@@ -54,7 +57,8 @@ class FeedbackMixin:
         """Record that Helm itself is about to put `text` into this session.
 
         `prefix` marks a notice the host types in its own words, which Helm
-        knows only by how it starts.
+        knows only by a phrase in it: a short prompt containing the phrase
+        is the host's.
         """
         path = self._helm_input_path(worker_id)
         if not path.parent.exists():
@@ -82,7 +86,8 @@ class FeedbackMixin:
         for entry in self._helm_inputs(self._helm_input_path(worker_id)):
             if entry.get("digest") == digest:
                 return True
-            if entry.get("prefix") and flat.startswith(entry["prefix"]):
+            if (entry.get("prefix") and len(flat) <= self.HOST_NOTICE_LIMIT
+                    and entry["prefix"] in flat):
                 return True
         return False
 

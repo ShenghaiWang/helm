@@ -3463,6 +3463,20 @@ def _relabel_leads_named_by(coordinator: Coordinator, task: dict[str, Any]) -> N
                 HerdrAdapter(coordinator).relabel_worker(worker["id"])
 
 
+def _launch_mode(worker: dict[str, Any], fallback: str) -> str:
+    """Where a launched worker is shown, and why when it is not the session's host."""
+    if worker.get("execution") == "herdr":
+        return worker.get("presentation") or "herdr"
+    note = worker.get("presentation_note")
+    return f"process; {note}" if note else fallback
+
+
+def _print_presentation_note(worker: dict[str, Any] | None) -> None:
+    note = (worker or {}).get("presentation_note")
+    if note:
+        print(f"  {note}")
+
+
 def _ensure_foreman(
     coordinator: Coordinator,
     project_id: str,
@@ -3523,6 +3537,7 @@ def _ensure_foreman(
         f"{_glyph_for(coordinator, project_id)} {project_id} appointed task lead "
         f"{started['worker']['id']} ({source})"
     )
+    _print_presentation_note(started.get("worker"))
     return started
 
 
@@ -4136,11 +4151,7 @@ def _cmd_run(ctx: _Context, args: argparse.Namespace) -> int | None:
         worker = HerdrAdapter(coordinator).launch_task(
             task["id"], args.worker_command_text, wait=not args.asynchronous
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "process fallback (Herdr unavailable)"
-        )
+        mode = _launch_mode(worker, "process fallback (Herdr unavailable)")
     else:
         worker = coordinator.launch_worker(
             task["id"], args.worker_command_text, wait=not args.asynchronous
@@ -4591,6 +4602,7 @@ def _cmd_worker(ctx: _Context, args: argparse.Namespace) -> int | None:
             f"pid={worker.get('pid')} agent={worker.get('agent_id', 'default')} "
             f"reason={worker.get('agent_reason', '')}"
         )
+        _print_presentation_note(worker)
     elif args.worker_command == "round":
         adapter = HerdrAdapter(coordinator)
         data = coordinator.store.load()
@@ -5137,11 +5149,7 @@ def _cmd_herdr(ctx: _Context, args: argparse.Namespace) -> int | None:
             domain=args.domain,
             agent=args.agent,
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "terminal fallback"
-        )
+        mode = _launch_mode(worker, "terminal fallback")
         _ensure_foreman(
             coordinator, worker["project_id"],
             ticket=_ticket_of_task(coordinator, worker.get("task_id")),
@@ -5469,8 +5477,8 @@ def _cmd_pending(ctx: _Context, args: argparse.Namespace) -> int | None:
     # it leaves the list the moment the prompt is gone; the same pass keeps
     # each project's card in the host in step with what waits here.
     blocked: list[dict[str, Any]] = []
-    with contextlib.suppress(HelmError, SafetyError, OSError), \
-            contextlib.redirect_stdout(io.StringIO()):
+    # Any failure in a host is the host's: this command must never fail.
+    with contextlib.suppress(Exception), contextlib.redirect_stdout(io.StringIO()):
         adapter = HerdrAdapter(coordinator)
         blocked = adapter.blocked_at_prompt()
         adapter.mirror_attention(blocked)
@@ -6020,6 +6028,7 @@ def _cmd_route(ctx: _Context, args: argparse.Namespace) -> int | None:
             hand_off=True,
         )
         foreman = started["worker"]
+        _print_presentation_note(foreman)
     else:
         existing = coordinator.foreman_for(args.project_id)
         if existing is None:
@@ -6174,11 +6183,7 @@ def _cmd_foreman(ctx: _Context, args: argparse.Namespace) -> int | None:
         worker = HerdrAdapter(coordinator).launch_task(
             task["id"], args.worker_command_text, wait=False
         )
-        mode = (
-            (worker.get("presentation") or "herdr")
-            if worker.get("execution") == "herdr"
-            else "process fallback (Herdr unavailable)"
-        )
+        mode = _launch_mode(worker, "process fallback (Herdr unavailable)")
     else:
         worker = coordinator.launch_worker(
             task["id"], args.worker_command_text, wait=False

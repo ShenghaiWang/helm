@@ -24,6 +24,7 @@ from helm.herdr import (
     SubprocessHerdrClient,
     default_client,
 )
+from helm import cli
 from helm.orca import OrcaClient
 
 from tests.support import FakeHerdr, HelmTestCase
@@ -381,6 +382,39 @@ class OrcaClientTests(FakeOrcaMixin, unittest.TestCase):
         self.client.mirror_status(pinned["workspace"]["workspace_id"], "Helm: x")
         self.assertEqual(len(self.calls()), before)
 
+    def test_an_unreadable_ledger_refuses_rather_than_crashing_or_rewriting(self) -> None:
+        pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
+        ledger = self.client.state_dir / "orca-terminals.json"
+        ledger.write_text("{not json")
+        with self.assertRaises(HerdrUnavailable):
+            self.client.pane_status(pane)
+        self.assertEqual(ledger.read_text(), "{not json")
+
+    def test_text_that_looks_like_a_flag_is_still_sent(self) -> None:
+        pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
+        self.client.pane_run(pane, "--all")
+        self.assertEqual(self.terminal(pane)["sent"][-1], "--all<enter>")
+        with self.assertRaises(HerdrUnavailable):
+            self.client._run(["terminal", "close", "--terminal", pane, "--all=true"])
+
+    def test_a_card_that_could_not_be_cleared_stays_owed(self) -> None:
+        space = self.client.workspace_create("p", home=self.home())["result"]
+        workspace_id = space["workspace"]["workspace_id"]
+        self.client.mirror_status(workspace_id, "Helm: needs you")
+        real_set_card = self.client._set_card
+
+        def failing(home: dict, text: str) -> None:
+            if not text:
+                raise HerdrUnavailable("Orca did not answer")
+            real_set_card(home, text)
+
+        with mock.patch.object(self.client, "_set_card", failing):
+            self.client.workspace_close(workspace_id)
+        homes = json.loads((self.client.state_dir / "orca-terminals.json").read_text())["homes"]
+        [home] = homes.values()
+        self.assertTrue(home["hidden"])
+        self.assertEqual(home["mirror"], "Helm: needs you")
+
     def test_status_names_what_the_agent_is_doing(self) -> None:
         pane = self.client.workspace_create("p", home=self.home())["result"]["root_pane"]["pane_id"]
         pane_of = lambda: self.client.pane_status(pane)["result"]["pane"]
@@ -513,6 +547,14 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         same = self.coordinator.create_task(project["id"], "same project, other host")
         fallback = orca_adapter.launch_task(same["id"], [sys.executable, "-c", ""], wait=False)
         self.assertEqual(fallback["execution"], "process")
+        # And it says so, on the record and in the launch line, so nobody
+        # looks in Orca for a terminal that was never opened.
+        note = "shown without a terminal: this project's space lives in Herdr, not Orca"
+        self.assertEqual(fallback["presentation_note"], note)
+        self.assertEqual(
+            self.coordinator.store.load()["workers"][fallback["id"]]["presentation_note"], note
+        )
+        self.assertEqual(cli._launch_mode(fallback, "process"), f"process; {note}")
 
         # And the other way round: an Orca worker is not Herdr's to judge.
         other_root = self.repo("cross-host-orca")
@@ -560,6 +602,10 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         self.assertIn("use the blue file", mail["body"])
         self.assertEqual(len(self.coordinator.inbox_notes(worker["id"])), 1)
 
+        # Orca's own one-line notice is the host's, never a person's pane input.
+        self.assertTrue(self.coordinator.is_helm_input(
+            worker["id"], "You have 1 new message. Run orca orchestration check to read it."
+        ))
         self.set_terminal(pane, agent="blocked", blocked_reason="agent-trust-workspace")
         self.assertEqual(adapter.answer_worker(worker["id"], "and again"), "")
         self.assertEqual(adapter.last_wake_outcome, "held")

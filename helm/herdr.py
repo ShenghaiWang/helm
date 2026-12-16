@@ -90,6 +90,11 @@ class HerdrNotFound(HerdrUnavailable):
 DEFAULT_WAIT_TIMEOUT = 5.0
 
 
+def _host_name(presentation: Any) -> str:
+    """How the commander knows a host. Records from before hosts were named are Herdr's."""
+    return {"herdr": "Herdr", "hc": "hc", "orca": "Orca"}.get(str(presentation or "herdr"), str(presentation))
+
+
 def _explicit_presentation() -> str:
     """`HELM_PRESENTATION`: herdr, hc, orca or process; empty means detect."""
     return os.environ.get("HELM_PRESENTATION", "").strip().lower()
@@ -1279,8 +1284,9 @@ class HerdrAdapter:
         existing = state["projects"].get(project["id"])
         if existing is not None and self._mine(existing) is None:
             raise HerdrUnavailable(
-                f"project {project['id']}'s space is in {existing.get('presentation')}, "
-                f"not {self.presentation}"
+                "shown without a terminal: this project's space lives in "
+                f"{_host_name(existing.get('presentation'))}, not "
+                f"{_host_name(self.presentation)}"
             )
         if existing is not None:
             self._owned(existing, f"workspace for project {project['id']}")
@@ -1586,8 +1592,19 @@ class HerdrAdapter:
         *,
         domain: str | None = None,
         agent: str | None = None,
+        why: str = "",
     ) -> dict[str, Any]:
-        return self.coordinator.launch_worker(task_id, command, wait=wait, domain=domain, agent=agent)
+        worker = self.coordinator.launch_worker(task_id, command, wait=wait, domain=domain, agent=agent)
+        if why:
+            # The session has a host but this worker is not in it. Said on the
+            # record and in the output, so nobody looks for a terminal that
+            # was never opened.
+            with self.coordinator.store.locked() as data:
+                record = data.get("workers", {}).get(worker["id"])
+                if record is not None:
+                    record["presentation_note"] = why
+            worker = {**worker, "presentation_note": why}
+        return worker
 
     def launch_task(
         self,
@@ -1620,9 +1637,12 @@ class HerdrAdapter:
                 raise HelmError(f"unknown project: {task['project_id']}")
             project_id = project["id"]
             project_layout = self._ensure_project_workspace(project)
-        except HerdrUnavailable:
+        except HerdrUnavailable as exc:
             self._remove_provisional_layouts(project_id=project_id)
-            return self._fallback(task_id, command, wait, domain=domain, agent=agent)
+            why = str(exc)
+            if not why.startswith("shown without a terminal"):
+                why = f"shown without a terminal: {self.presentation} could not open it ({why})"
+            return self._fallback(task_id, command, wait, domain=domain, agent=agent, why=why)
         except HelmError:
             self._remove_provisional_layouts(project_id=project_id)
             raise
