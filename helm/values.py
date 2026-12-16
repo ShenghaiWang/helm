@@ -601,6 +601,22 @@ DELIVERED_TASK_STATES = frozenset({"merged", "pr-merged"})
 #: moves nothing: a `failure` arriving after a discard once turned the task
 #: back into a failure decision about work that no longer exists.
 FINAL_TASK_STATES = DELIVERED_TASK_STATES | {"discarded"}
+#: States in which a task's change exists but has not been delivered. Only a
+#: candidate for the unmerged list: `task_awaits_merge` also asks whether
+#: there is a change at all.
+UNMERGED_TASK_STATES = frozenset({"completed", "approved", "approval-needed", "pr-open"})
+#: How many entries of one list a status view or a lead's brief shows before
+#: it says how many more there are. Every list in those views grows with the
+#: project's age; unbounded, a long-lived project's brief outgrew the text
+#: limit and its tail was cut.
+STATUS_LIST_SHOWN = 10
+
+
+def newest(entries: list[Any], limit: int | None = STATUS_LIST_SHOWN) -> tuple[list[Any], int]:
+    """The last `limit` of a list in oldest-first order, and how many were left out."""
+    if limit is None or len(entries) <= limit:
+        return list(entries), 0
+    return list(entries[-limit:]), len(entries) - limit
 #: Action items Helm raises itself and can answer itself, versus the free-text
 #: follow-up somebody wrote down. Only the first kind is auto-resolved: Helm
 #: knows when a delivery decision has been taken, and cannot know whether a
