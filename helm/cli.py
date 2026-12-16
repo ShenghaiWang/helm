@@ -980,7 +980,19 @@ def _print_project_status(status: dict[str, Any], *, show_all: bool = False) -> 
     for entry in section("routed requests awaiting the task lead", status.get("pending_requests") or []):
         first = (entry["text"].strip().splitlines() or [""])[0][:120]
         print(f"    {entry['at'][:10]} {first} (task={entry['task_id']})")
-    for entry in section("action items", status["action_items"]):
+    # A decision waiting on the commander is never the part that gets cut,
+    # and the oldest one is the one waiting longest; only follow-ups are capped.
+    decisions = [e for e in status["action_items"] if e.get("kind") in GATE_ACTION_KINDS]
+    follow_ups = [e for e in status["action_items"] if e.get("kind") not in GATE_ACTION_KINDS]
+    shown_items = decisions + newest(follow_ups, None if show_all else STATUS_LIST_SHOWN)[0]
+    if shown_items:
+        print("  action items:")
+    if len(decisions) + len(follow_ups) > len(shown_items):
+        print(
+            f"    ({len(decisions) + len(follow_ups) - len(shown_items)} older follow-ups "
+            f"not shown: helm project status {p['id']} --all)"
+        )
+    for entry in shown_items:
         task = f" task={entry['task_id']}" if entry.get("task_id") else ""
         gate = " [decision]" if entry.get("kind") in GATE_ACTION_KINDS else ""
         print(

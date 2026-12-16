@@ -98,3 +98,37 @@ class LeanStatusTests(HelmTestCase):
         self.assertFalse(self.coordinator.task_awaits_merge(record, data["projects"][project["id"]]))
         record["status"] = "pr-open"
         self.assertTrue(self.coordinator.task_awaits_merge(record, data["projects"][project["id"]]))
+
+    def test_a_tag_named_like_the_base_does_not_hide_work(self) -> None:
+        root = self.repo("tagged")
+        project = self.coordinator.register_project("Tagged", str(root), project_id="tagged")
+        task = self.coordinator.create_task(project["id"], "change at a tagged tip")
+        self.coordinator.launch_worker(task["id"], [sys.executable, "-c", COMMIT])
+        data = self.coordinator.store.load()
+        record = data["tasks"][task["id"]]
+        subprocess.run(
+            ["git", "-C", str(root), "tag", record["base_branch"], record["branch"]], check=True
+        )
+
+        self.assertTrue(self.coordinator.task_awaits_merge(record, data["projects"][project["id"]]))
+
+    def test_commander_decisions_are_never_the_part_status_cuts(self) -> None:
+        def item(n: int, kind: str) -> dict[str, object]:
+            return {"at": f"2021-01-01T00:00:{n:02d}", "text": f"{kind}-{n}", "source": "helm", "kind": kind}
+
+        status = {
+            "project": {"id": "p", "name": "P", "glyph": ""},
+            "counts": {}, "pending_requests": [], "situation": [], "feedback": [],
+            "unmerged": [], "needs_attention": [], "evidence": [], "grants": [],
+            "history_entries": 0,
+            "action_items": [item(0, "delivery-decision")]
+            + [item(n, "follow-up") for n in range(1, STATUS_LIST_SHOWN + 4)],
+        }
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli._print_project_status(status)
+        text = out.getvalue()
+        self.assertIn("delivery-decision-0", text)
+        self.assertNotIn("follow-up-1 ", text)
+        self.assertIn(f"follow-up-{STATUS_LIST_SHOWN + 3} ", text)
+        self.assertIn("(3 older follow-ups not shown: helm project status p --all)", text)

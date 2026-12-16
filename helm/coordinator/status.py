@@ -497,6 +497,13 @@ class StatusMixin:
         When git cannot say, the task stays listed; a stale line costs a
         glance, a missing one loses work.
 
+        "Resolved" is `task_delivery_resolved`'s word, so a cleaned-up task is
+        off the list even when cleanup kept its branch as the only copy:
+        cleanup is the commander's decision about that work, and the kept
+        branch is reported by the cleanup itself. Uncommitted changes in a
+        worktree are not a change to merge either; the delivery decision
+        still covers that task.
+
         `refs` caches the branch listings per repository and base, so asking
         about many tasks costs two git calls rather than a few per task.
         """
@@ -533,6 +540,10 @@ class StatusMixin:
         """Every local branch, and those with commits `base` lacks; None if git cannot say."""
         try:
             existing = _git(root, "for-each-ref", "--format=%(refname)", "refs/heads/")
+            # Qualified when it is a local branch: a bare name resolves a tag
+            # of the same name first, and a tag at a task's tip hid its work.
+            if f"refs/heads/{base}" in existing.splitlines():
+                base = f"refs/heads/{base}"
             ahead = _git(
                 root, "for-each-ref", "--format=%(refname)", f"--no-merged={base}", "refs/heads/"
             )

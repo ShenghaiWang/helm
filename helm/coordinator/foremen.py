@@ -618,7 +618,7 @@ class ForemenMixin:
             shown, hidden = newest(status["needs_attention"])
             for entry in shown:
                 lines.append(
-                    f"- {entry['worker_id']} [{entry['verdict']}] {entry['detail']}"
+                    f"- {entry['worker_id']} [{entry['verdict']}] {str(entry['detail'])[:200]}"
                 )
             if hidden:
                 lines.append(f"- and {hidden} more: {more}")
