@@ -1815,31 +1815,38 @@ class HerdrAdapter:
     _ACTIVE_TASK_STATES = {"created", "allocated", "running"}
     _ATTENTION_TASK_STATES = {"blocked", "failed", "approval-needed"}
 
-    def _terminal_message(self, worker_id: str, after: int = 0) -> dict[str, Any] | None:
+    def _terminal_message(
+        self, worker_id: str, seen: frozenset[str] = frozenset()
+    ) -> dict[str, Any] | None:
         data = self.coordinator.store.load()
         found = [
             message
-            for message in data.get("messages", [])[after:]
+            for message in data.get("messages", [])
             if message.get("worker_id") == worker_id
             and message.get("kind") in {"result", "blocker", "failure"}
+            and message.get("id") not in seen
         ]
         return found[-1] if found else None
 
-    def _message_count(self) -> int:
-        return len(self.coordinator.store.load().get("messages", []))
+    def _seen_messages(self) -> frozenset[str]:
+        # Ids, not a count: archiving and cleanup remove other tasks' messages
+        # while a wait runs, so a remembered position lands past the answer.
+        return frozenset(
+            message.get("id") for message in self.coordinator.store.load().get("messages", [])
+        )
 
     def _await_terminal(
         self,
         worker_id: str,
         *,
-        after: int,
+        seen: frozenset[str],
         timeout: float,
         poll: float = 5.0,
         output_mark: int | None = None,
         brief: str = "",
         watch_session: bool = False,
     ) -> dict[str, Any] | None:
-        # The offset is captured by the caller BEFORE it launches or answers,
+        # `seen` is captured by the caller BEFORE it launches or answers,
         # so a worker that reports instantly is not missed and a stale verdict
         # from an earlier round is never mistaken for this round's answer.
         deadline = time.monotonic() + timeout
@@ -1848,7 +1855,7 @@ class HerdrAdapter:
         round_start = output_mark if output_mark is not None else self._output_mark(worker_id)
         log_size, still_since = self._output_mark(worker_id), time.monotonic()
         while time.monotonic() < deadline:
-            message = self._terminal_message(worker_id, after)
+            message = self._terminal_message(worker_id, seen)
             if message is not None:
                 return message
             # Recovery is checked every round, not only once the wait runs
@@ -1869,7 +1876,7 @@ class HerdrAdapter:
                 # retries on another runtime.
                 worker = self.coordinator.store.load().get("workers", {}).get(worker_id) or {}
                 if worker.get("status") not in (None, "running"):
-                    return self._terminal_message(worker_id, after) or {
+                    return self._terminal_message(worker_id, seen) or {
                         "kind": "failure",
                         "text": f"Worker {worker_id} ended ({worker.get('status')}) "
                         "without reporting a verdict",
@@ -2172,7 +2179,7 @@ class HerdrAdapter:
         try:
             while round_number < rounds_budget:
                 round_number += 1
-                before = self._message_count()
+                seen = self._seen_messages()
                 reviewer_is_running = False
                 if reviewer_worker is not None:
                     current = self.coordinator.store.load().get("workers", {}).get(reviewer_worker["id"])
@@ -2372,7 +2379,7 @@ class HerdrAdapter:
                     )
                 outcome = self._await_terminal(
                     reviewer_worker["id"],
-                    after=before,
+                    seen=seen,
                     timeout=timeout,
                     output_mark=mark,
                     # The reviewer's own brief, so an echo of it in the pane is
@@ -2492,7 +2499,7 @@ class HerdrAdapter:
                     # decides.
                     verdict = "unresolved"
                     break
-                author_before = self._message_count()
+                author_seen = self._seen_messages()
                 self.answer_worker(
                     author["id"],
                     "Review findings from an independent reviewer. Address them on your task "
@@ -2505,7 +2512,7 @@ class HerdrAdapter:
                         source="Review loop",
                     )
                 if self._await_terminal(
-                    author["id"], after=author_before, timeout=timeout
+                    author["id"], seen=author_seen, timeout=timeout
                 ) is None:
                     verdict = "author-timeout"
                     with contextlib.suppress(HelmError, OSError):

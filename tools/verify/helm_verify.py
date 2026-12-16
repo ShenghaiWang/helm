@@ -13,7 +13,8 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py teardown <dir> [<keep>]  # kill its workers, keep evidence, remove it
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
-Flows: doctor, small, reject, gates, rebase, skillsets, pending, isolation.
+Flows: doctor, small, reject, gates, rebase, skillsets, review-method,
+archive-during-review, pending, isolation.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -262,6 +264,14 @@ def fake_agent(argv: list[str]) -> int:
         push("result", f"added {name}")
     elif mode == "review":
         push("result", argv[1])
+    elif mode == "review-gated":
+        # argv: gate file, then the verdict. Reports only once the harness opens the gate.
+        gate = Path(argv[1])
+        for _ in range(1200):
+            if gate.exists():
+                break
+            time.sleep(0.1)
+        push("result", argv[2])
     elif mode == "review-method":
         # argv: report file, then the verdict. Records what a method reviewer can see and do.
         seen = {"line": "REVIEW METHOD" in json.dumps(context)}
@@ -310,6 +320,8 @@ def populate_sandbox(path: Path) -> None:
     profiles = [
         {"id": "fake-reviewer", "command": shlex.split(fake_agent_command(root, "review", APPROVE))},
         {"id": "fake-rejecter", "command": shlex.split(fake_agent_command(root, "review", REJECT))},
+        {"id": "fake-gated-reviewer",
+         "command": shlex.split(fake_agent_command(root, "review-gated", str(path / "evidence" / "review-gate"), APPROVE))},
         {"id": "fake-method-reviewer", "runtime": "claude",
          "command": shlex.split(fake_agent_command(root, "review-method", str(path / "evidence" / "method-report.json"), APPROVE))},
     ]
@@ -492,6 +504,44 @@ def flow_review_method(f: Flow) -> None:
     f.must("prefs", "unset", "skills.sets", what="prefs unset skills.sets")
 
 
+def flow_archive_during_review(f: Flow) -> None:
+    settled = f.create("add a settled file", "--shape", "small", "--shape-reason", "one new text file")
+    f.work(settled, "settled.txt")
+    f.review(settled, "fake-reviewer", 0)
+    f.must("task", "approve", settled, "--note", "verify-helm", what="approve the task to be archived")
+    f.must("task", "merge", settled, what="merge the task to be archived")
+    task = f.create("add a watched file", "--shape", "small", "--shape-reason", "one new text file")
+    f.work(task, "watched.txt")
+    gate = f.sb.evidence / "review-gate"
+    gate.unlink(missing_ok=True)
+    outcome: dict[str, subprocess.CompletedProcess] = {}
+    review = threading.Thread(target=lambda: outcome.update(proc=f.sb.helm(
+        "review", task, "--reviewer-agent", "fake-gated-reviewer", "--timeout", "90")))
+    review.start()
+    try:
+        deadline = time.monotonic() + 60
+        waiting = False
+        while time.monotonic() < deadline and not waiting:
+            reviewers = [t["id"] for t in f.sb.state()["tasks"].values() if t.get("reviews") == task]
+            waiting = any(w.get("status") == "running" for r in reviewers for w in f.sb.workers_of(r))
+            time.sleep(0.2)
+        f.check(waiting, "the gated reviewer is running while helm review waits")
+        before = len(f.sb.state()["messages"])
+        f.must("task", "cleanup", settled, what="task cleanup during the review wait exits 0")
+        after = len(f.sb.state()["messages"])
+        f.check(after < before, f"cleanup archived messages mid-wait ({before} -> {after})")
+    finally:
+        gate.write_text("open\n", encoding="utf-8")
+        review.join(180)
+    proc = outcome.get("proc")
+    out = (proc.stdout + proc.stderr).strip() if proc else "review did not finish"
+    f.check(proc is not None and proc.returncode == 0, "the review finishes approved",
+            " | ".join(out.splitlines()[-3:]))
+    f.check("without reporting a verdict" not in out, "the reviewer's APPROVED is not read as silence",
+            " | ".join(out.splitlines()[-3:]))
+    f.must("task", "approve", task, "--note", "verify-helm", what="task approve accepts the recorded review")
+
+
 def flow_pending(f: Flow) -> None:
     f.run("pending", "--changes", what="pending --changes primes")
     task = f.create("add pending probe", "--shape", "small", "--shape-reason", "one file")
@@ -529,6 +579,7 @@ FLOWS = {
     "rebase": flow_rebase,
     "skillsets": flow_skillsets,
     "review-method": flow_review_method,
+    "archive-during-review": flow_archive_during_review,
     "pending": flow_pending,
     "isolation": flow_isolation,
 }
