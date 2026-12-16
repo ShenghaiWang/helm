@@ -46,6 +46,7 @@ LAYERED = (
     "coordinator/protection.py",
     "coordinator/foremen.py",
     "coordinator/workers.py",
+    "coordinator/feedback.py",
     "coordinator/caller.py",
     "coordinator/learning.py",
     "coordinator/health.py",

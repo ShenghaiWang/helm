@@ -594,7 +594,21 @@ class LaunchMixin:
                             }
                         ]
                     }
-                ]
+                ],
+                # Every prompt that reaches the session, recorded on the task as
+                # unverified pane input. Silent and never blocking: it prints
+                # nothing, so it adds nothing to the prompt.
+                "UserPromptSubmit": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": shlex.join(self._worker_helm_command("feedback", worker_id)),
+                                "timeout": 10,
+                            }
+                        ]
+                    }
+                ],
             }
         }
         path = worker_dir / "claude-settings.json"
@@ -1132,9 +1146,12 @@ class LaunchMixin:
         _write_private_text(log_file, "")
         # An agent CLI is told where its assignment is; a plain external
         # worker command has no prompt slot and is left exactly as configured.
+        prompt = self._worker_prompt(project, task, context_file)
+        # The launch prompt is Helm's, not a person's: the prompt hook skips it.
+        self.note_helm_input(worker_id, prompt)
         command_args = runtimes.apply_prompt(
             command_args,
-            self._worker_prompt(project, task, context_file),
+            prompt,
             str(worker_dir),
             str(self.store.directory),
             str(project.get("git_common_dir") or ""),

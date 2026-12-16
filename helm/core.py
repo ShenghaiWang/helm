@@ -159,6 +159,7 @@ from .coordinator.launch import LaunchMixin
 from .coordinator.learning import LearningMixin
 from .coordinator.skills import SkillsMixin
 from .coordinator.workers import WorkersMixin
+from .coordinator.feedback import FeedbackMixin
 from .coordinator.status import StatusMixin
 
 
@@ -206,6 +207,7 @@ class Coordinator(
     DecisionsMixin,
     ForemenMixin,
     WorkersMixin,
+    FeedbackMixin,
     CallerMixin,
     CoordinatorBase,
 ):

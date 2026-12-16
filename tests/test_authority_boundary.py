@@ -30,6 +30,7 @@ CORE_SEAMS: dict[tuple[str, str | None], str] = {
     ("approval", "release"): "release_task_hold",
     ("approval", "repair"): "repair_task_hold",
     ("gate", "decide"): "decide_gate",
+    ("feedback", "accept"): "accept_feedback",
     ("task", "delivery"): "set_task_delivery",
     ("task", "amend"): "amend_contract",
     ("authority", None): "configure_authority",
