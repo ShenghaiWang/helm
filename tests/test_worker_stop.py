@@ -84,6 +84,21 @@ class WorkerStopTests(HelmTestCase):
         self.coordinator.stop_worker(worker["id"], "test over", grace=0.5)
         self.assertIsNone(bystander.poll(), "stop killed a process outside the worker's tree")
 
+    def test_stop_never_walks_a_recycled_pid(self) -> None:
+        bystander = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, time; subprocess.Popen(['sleep', '60']); time.sleep(60)"],
+            start_new_session=True,
+        )
+        self.addCleanup(bystander.wait)
+        self.addCleanup(lambda: os.killpg(bystander.pid, signal.SIGKILL))
+        worker, _ = self._launch_agent("recycled")
+        self.coordinator.stop_worker(worker["id"], "test over", grace=0.5)
+        data = self.coordinator.store.load()
+        data["workers"][worker["id"]]["pid"] = bystander.pid
+        self.coordinator.store.save(data)
+        self.coordinator.stop_worker(worker["id"], "again", grace=0.5)
+        self.assertIsNone(bystander.poll(), "stop killed whatever now holds a settled worker's old pid")
+
     def test_a_stopped_lead_can_no_longer_create_tasks(self) -> None:
         root = self.repo("lead")
         project = self.coordinator.register_project("Lead", str(root), project_id="lead")

@@ -860,7 +860,7 @@ class ForemenMixin:
         )
         if candidate is None:
             return None
-        self._terminate_process(candidate.get("pid"))
+        self._terminate_process(candidate)
         with self.store.locked() as locked:
             worker = locked["workers"][candidate["id"]]
             task = self._task(locked, worker["task_id"])

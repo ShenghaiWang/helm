@@ -197,6 +197,20 @@ def busy_child(
     return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)
 
 
+def _command_of(pid: int) -> str | None:
+    """The command line `pid` runs, or None when it is gone or unreadable."""
+    try:
+        command = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return command or None
+
+
 def _process_tree(root: int, known: frozenset[int] = frozenset()) -> tuple[set[int], set[int]] | None:
     """The processes `root` started, as (every pid seen, the ones still running).
 
