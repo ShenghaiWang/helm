@@ -3,10 +3,13 @@
 Orca has worktrees, tabs and terminals, but Helm keeps owning its own
 worktrees, so this client uses only Orca terminals: a pane is one Orca
 terminal, addressed by the handle Orca returned; a tab and a workspace are
-Helm-minted ids, as in the hc client. Orca terminals carry no labels, so
-ownership is a ledger in Helm's state directory: a handle and the
-incarnation Orca gave it when Helm created it. Anything not in that ledger,
-or whose incarnation has changed, is refused.
+Helm-minted ids, as in the hc client. Every terminal Helm opens is an Orca
+tab of its own, even a "split" beside a ticket's other agents: an Orca split
+halves the pane it splits, and a lead's pane halved for each worker became
+unreadable. The ticket's terminals stay one group in Helm's ledger. Orca
+terminals carry no labels, so ownership is a ledger in Helm's state
+directory: a handle and the incarnation Orca gave it when Helm created it.
+Anything not in that ledger, or whose incarnation has changed, is refused.
 
 Orca places a terminal only in a folder registered in its sidebar. Each
 project's space goes into that project's own Helm worktree folder
@@ -91,7 +94,6 @@ class OrcaClient:
     RETRY_SECONDS = 3.0
     STATUS_WAIT_MS = "200"
     KEY_BYTES = {"Enter": "\r", "Escape": "\x1b", "Tab": "\t", "C-c": "\x03"}
-    DIRECTIONS = {"right": "vertical", "down": "horizontal"}
 
     def __init__(self, executable: str | None = None, state_dir: Path | None = None):
         self.executable = executable or orca_executable()
@@ -437,6 +439,11 @@ class OrcaClient:
     ) -> str:
         handle = terminal.get("handle")
         incarnation = terminal.get("incarnationId")
+        if handle and not incarnation:
+            # It exists and it is Helm's, but without its incarnation Helm
+            # could never prove it again: close it rather than leave it open.
+            with contextlib.suppress(HerdrUnavailable):
+                self._call(["terminal", "close", "--terminal", str(handle)])
         if not handle or not incarnation:
             raise HerdrUnavailable("Orca did not return a terminal handle and incarnation")
         with self._ledger() as ledger:
@@ -454,9 +461,12 @@ class OrcaClient:
     def _create(
         self, *, workspace: str, tab: str, label: str, cwd: str | None, placement: str, home: str | None
     ) -> str:
+        # --keep-open: a terminal created from an Orca orchestration worker
+        # otherwise closes with that worker, and a Helm worker's terminal must
+        # outlive whoever launched it. Helm closes its terminals itself.
         reply = self._call([
             "terminal", "create", "--worktree", placement, "--title", label,
-            "--command", self._cd(cwd),
+            "--command", self._cd(cwd), "--keep-open",
         ])
         terminal = (reply.get("result") or {}).get("terminal") or {}
         return self._record(terminal, workspace=workspace, tab=tab, placement=placement, home=home)
@@ -509,18 +519,12 @@ class OrcaClient:
         }
 
     def pane_split(self, pane_id: str, direction: str, cwd: str) -> dict[str, Any]:
+        """A terminal beside `pane_id` in Helm's tab, as an Orca tab of its own."""
         entry = self._entry(pane_id)
         self._live(pane_id)
-        reply = self._call([
-            "terminal", "split", "--terminal", pane_id,
-            "--direction", self.DIRECTIONS.get(direction, "vertical"),
-            "--command", self._cd(cwd),
-        ])
-        result = reply.get("result") or {}
-        terminal = result.get("terminal") or result.get("split") or result
-        pane = self._record(
-            terminal, workspace=entry["workspace"], tab=entry["tab"],
-            placement=entry.get("placement") or "", home=entry.get("home"),
+        pane = self._create(
+            workspace=entry["workspace"], tab=entry["tab"], label=Path(cwd).name or "helm", cwd=cwd,
+            placement=entry.get("placement") or self._worktree(), home=entry.get("home"),
         )
         return {"result": {"pane": {"pane_id": pane}}}
 
@@ -536,8 +540,9 @@ class OrcaClient:
         return self._call(["terminal", "rename", "--terminal", live[0], "--title", label])
 
     def pane_rename(self, pane_id: str, label: str) -> dict[str, Any]:
+        # Each Helm terminal is alone in its Orca tab, so its tab title is its name.
         self._live(pane_id)
-        return self._call(["terminal", "set-pane-title", "--terminal", pane_id, "--title", label])
+        return self._call(["terminal", "rename", "--terminal", pane_id, "--title", label])
 
     # -- input -------------------------------------------------------------
 
