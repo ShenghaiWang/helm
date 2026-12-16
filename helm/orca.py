@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from .core import new_id
-from .herdr import HerdrNotFound, HerdrUnavailable
+from .herdr import HerdrNotFound, HerdrUnavailable, _explicit_presentation
 
 APP_BUNDLE_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
@@ -83,7 +83,7 @@ class OrcaClient:
     # -- selection ---------------------------------------------------------
 
     def chosen(self) -> bool:
-        explicit = os.environ.get("HELM_PRESENTATION", "").strip()
+        explicit = _explicit_presentation()
         return explicit == "orca" if explicit else inside_orca()
 
     def reachable(self) -> bool:

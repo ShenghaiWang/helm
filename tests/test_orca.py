@@ -293,6 +293,10 @@ class PresentationChoiceTests(FakeOrcaMixin, unittest.TestCase):
             client = self.choose(HELM_PRESENTATION="process", **env)
             self.assertFalse(client.available(), env)
 
+    def test_an_explicit_choice_ignores_case_and_spaces(self) -> None:
+        for value in ("ORCA", " Orca "):
+            self.assertIsInstance(self.choose(HELM_PRESENTATION=value), OrcaClient, value)
+
     def test_an_unreachable_orca_falls_back(self) -> None:
         client = self.choose(ORCA_TERMINAL_HANDLE="term_1", FAKE_ORCA_DOWN="1")
         self.assertNotIsInstance(client, OrcaClient)
@@ -375,6 +379,15 @@ class OrcaAdapterTests(FakeOrcaMixin, HelmTestCase):
         self.assertIsNone(
             HerdrAdapter(self.coordinator, herdr)._provider_worker_alive({**orca_worker, "pid": None})
         )
+
+        # Stopping it from Herdr leaves its Orca pane and record for Orca to close.
+        record = self.coordinator.store.load()["integrations"]["herdr"]["workers"][orca_worker["id"]]
+        herdr.missing.add(record["tab_id"])
+        stopped = HerdrAdapter(self.coordinator, herdr).stop_worker(orca_worker["id"], "test")
+        self.assertFalse(stopped["tab_closed"])
+        self.assertIn(orca_worker["id"], self.coordinator.store.load()["integrations"]["herdr"]["workers"])
+        self.assertNotIn(record["tab_id"], herdr.closed_tabs)
+        self.assertFalse(self.orca_state()["terminals"][record["pane_id"]]["closed"])
 
 
 if __name__ == "__main__":

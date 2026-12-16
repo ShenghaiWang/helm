@@ -1472,7 +1472,7 @@ class HerdrAdapter:
         """
         data = self.coordinator.store.load()
         workers = self._herdr_state(data).get("workers", {})
-        layout = workers.get(worker_id) or {}
+        layout = self._mine(workers.get(worker_id)) or {}
         tab_id = layout.get("tab_id")
         if not tab_id:
             return
@@ -1480,6 +1480,7 @@ class HerdrAdapter:
             other_id
             for other_id, other in workers.items()
             if other_id != worker_id
+            and self._mine(other) is not None
             and other.get("tab_id") == tab_id
             and not self._pane_gone(other.get("pane_id"))
         ]
@@ -2818,7 +2819,8 @@ class HerdrAdapter:
             self.coordinator.capture_evidence(worker_id)
         stopped = self.coordinator.stop_worker(worker_id, reason)
         data = self.coordinator.store.load()
-        layout = self._herdr_state(data).get("workers", {}).get(worker_id) or {}
+        # Another host's pane is that host's to close: its record stays for it.
+        layout = self._mine(self._herdr_state(data).get("workers", {}).get(worker_id)) or {}
         tab_id = layout.get("tab_id")
         stopped["tab_closed"] = False
         if tab_id:
