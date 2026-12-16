@@ -23,6 +23,7 @@ from ..values import (
     FOREMAN_DOMAIN,
     FOREMAN_RULES,
     SAFE_TEXT_LIMIT,
+    newest,
     _TERMINAL_WORKER_TASK_STATES,
     _dt_now,
     _parse_iso,
@@ -608,26 +609,38 @@ class ForemenMixin:
             lines.append(block)
         # Ahead of the state of play for the same reason as the requests: a
         # stalled worker is something to act on, the history is not.
+        # Every list below grows with the project's age, so each shows its
+        # newest few and says how many more the full status holds.
+        more = f"helm project status {project_id} --all"
         if status["needs_attention"]:
             lines.append("")
             lines.append("NEEDS ATTENTION NOW:")
-            for entry in status["needs_attention"]:
+            shown, hidden = newest(status["needs_attention"])
+            for entry in shown:
                 lines.append(
                     f"- {entry['worker_id']} [{entry['verdict']}] {entry['detail']}"
                 )
+            if hidden:
+                lines.append(f"- and {hidden} more: {more}")
         lines.extend([
             "",
             "CURRENT STATE OF PLAY (re-read it with `helm project status "
             f"{project_id}` rather than trusting this snapshot):",
         ])
-        for entry in status["situation"]:
+        shown, hidden = newest(status["situation"])
+        if hidden:
+            lines.append(f"- {hidden} earlier: {more}")
+        for entry in shown:
             lines.append(f"- {entry['at'][:10]} {entry['text']}")
         if status["unmerged"]:
             lines.append("")
-            lines.append("UNMERGED WORK (you may drive it; only the human merges):")
-            for entry in status["unmerged"]:
+            lines.append("UNMERGED WORK, newest first (you may drive it; only the human merges):")
+            shown, hidden = newest(status["unmerged"])
+            for entry in reversed(shown):
                 name = task_name(data["tasks"].get(entry["task_id"]), fallback=entry["task_id"])
                 lines.append(f"- {entry['task_id']} [{entry['status']}] {name}")
+            if hidden:
+                lines.append(f"- and {hidden} more: {more}")
         return "\n".join(lines)
 
     #: Room left in a lead's brief for the state of play after its rules and requests.

@@ -23,6 +23,7 @@ from typing import Any, Iterator, Sequence
 from .. import archive
 from ..authority import AUTHORITY_ENV, Authority
 from ..errors import HelmError, SafetyError
+from ..git import _git
 from ..paths import _private_dir, _write_private_text, canonical, overlaps
 from ..processes import _process_parents, _scan_worker_pid
 from ..values import (
@@ -40,6 +41,7 @@ from ..values import (
     HEALTHY_WORKER_VERDICTS,
     REQUIREMENT_GATE_KIND,
     SOLUTION_GATE_KIND,
+    UNMERGED_TASK_STATES,
     WORKTREELESS_ROLES,
     _TERMINAL_WORKER_TASK_STATES,
     _safe_text,
@@ -434,6 +436,7 @@ class StatusMixin:
             status_snapshot = json.loads(json.dumps(status))
         status = status_snapshot
         health = [h for h in self.worker_health() if h["project_id"] == project_id]
+        refs: dict[tuple[str, str], tuple[set[str], set[str]] | None] = {}
         return {
             "project": {"id": project_id, "name": project.get("name"),
                         "glyph": project_glyph(project.get("color", ""))},
@@ -454,13 +457,13 @@ class StatusMixin:
             "needs_attention": [
                 h for h in health if h["verdict"] not in HEALTHY_WORKER_VERDICTS
             ],
+            # Oldest first, like every other list here, so a view that keeps
+            # the newest few keeps the tail.
             "unmerged": [
                 {"task_id": t["id"], "status": t["status"], "branch": t.get("branch"),
-                 "brief": _safe_text(t.get("brief", "")).strip().splitlines()[0][:120]}
-                for t in tasks
-                if t.get("status") in {"completed", "approved", "approval-needed", "pr-open"}
-                # A foreman produces no change, so it is never work to merge.
-                and t.get("role") != "foreman"
+                 "brief": (_safe_text(t.get("brief", "")).strip().splitlines() or [""])[0][:120]}
+                for t in sorted(tasks, key=lambda t: (t.get("created_at") or "", t["id"]))
+                if self.task_awaits_merge(t, project, refs)
             ],
             "grants": [g for g in self.list_approval_grants()
                        if g["project_id"] in (None, project_id)],
@@ -477,6 +480,65 @@ class StatusMixin:
             "evidence": list(pruned.values()),
             "history_entries": len(status["history"]),
         }
+
+    def task_awaits_merge(
+        self,
+        task: dict[str, Any],
+        project: dict[str, Any],
+        refs: dict[tuple[str, str], tuple[set[str], set[str]] | None] | None = None,
+    ) -> bool:
+        """Whether this task holds a change nobody has merged yet.
+
+        The status alone said yes to every `completed` task ever run, so a
+        long-lived project listed hundreds: read-only research, rounds that
+        committed nothing, work whose checkout was cleaned up long ago. A task
+        belongs here only if there is a change to merge: a state-changing
+        worker, not yet resolved, whose branch has commits its base lacks.
+        When git cannot say, the task stays listed; a stale line costs a
+        glance, a missing one loses work.
+
+        `refs` caches the branch listings per repository and base, so asking
+        about many tasks costs two git calls rather than a few per task.
+        """
+        if task.get("status") not in UNMERGED_TASK_STATES:
+            return False
+        if task.get("role") in WORKTREELESS_ROLES:
+            return False
+        if task.get("read_only") and not task.get("was_state_changing"):
+            return False
+        if self.task_delivery_resolved(task):
+            return False
+        branch, base = task.get("branch"), task.get("base_branch")
+        if not branch:
+            return False
+        if not base or not project.get("root"):
+            return True
+        refs = {} if refs is None else refs
+        key = (str(project["root"]), str(base))
+        if key not in refs:
+            refs[key] = self._branch_listing(Path(key[0]), key[1])
+        listing = refs[key]
+        if listing is None:
+            return True
+        existing, ahead = listing
+        ref = f"refs/heads/{branch}"
+        if ref not in existing:
+            # No local branch, so nothing local to merge; an open PR still
+            # holds its commits on the forge.
+            return task.get("status") == "pr-open"
+        return ref in ahead
+
+    @staticmethod
+    def _branch_listing(root: Path, base: str) -> tuple[set[str], set[str]] | None:
+        """Every local branch, and those with commits `base` lacks; None if git cannot say."""
+        try:
+            existing = _git(root, "for-each-ref", "--format=%(refname)", "refs/heads/")
+            ahead = _git(
+                root, "for-each-ref", "--format=%(refname)", f"--no-merged={base}", "refs/heads/"
+            )
+        except HelmError:
+            return None
+        return set(existing.splitlines()), set(ahead.splitlines())
 
     def acknowledge_updates(
         self, project_id: str, entry_ids: list[str] | None = None
@@ -689,6 +751,7 @@ class StatusMixin:
             for m in messages
             if m.get("kind") in {"failure", "blocker"}
         ]
+        refs: dict[tuple[str, str], tuple[set[str], set[str]] | None] = {}
         return {
             "window_hours": since_hours,
             "tasks_created": len(tasks),
@@ -703,7 +766,8 @@ class StatusMixin:
             ],
             "unmerged_completed": [
                 t["id"] for t in tasks
-                if t.get("status") in {"completed", "approved", "approval-needed"}
+                if t.get("status") != "pr-open"
+                and self.task_awaits_merge(t, data.get("projects", {}).get(t.get("project_id")) or {}, refs)
             ],
             "health": self.worker_health(),
             "prompt": (

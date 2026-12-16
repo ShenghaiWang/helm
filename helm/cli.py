@@ -23,7 +23,7 @@ from .values import GRANTABLE_ACTIONS, NO_SKILL_SET, REVIEW_SKILL_SETS, SKILL_SE
 from .coordinator.tidy import STALE_FOLLOW_UP_DAYS
 from .learned import bound_learned_knowledge
 from .naming import task_name, ticket_of
-from .values import SMART_ZONE_TOKENS
+from .values import SMART_ZONE_TOKENS, STATUS_LIST_SHOWN, newest
 from .core import (
     HEALTHY_WORKER_VERDICTS,
     EFFORT_LEVELS,
@@ -959,53 +959,52 @@ def _glyph_for(coordinator: Coordinator, project_id: str) -> str:
     return ""
 
 
-def _print_project_status(status: dict[str, Any]) -> None:
+def _print_project_status(status: dict[str, Any], *, show_all: bool = False) -> None:
     p = status["project"]
     print(f"{p['glyph']} {p['name']} ({p['id']})")
     counts = " ".join(f"{k}={v}" for k, v in status["counts"].items())
     print(f"  tasks: {counts or 'none'}")
-    if status.get("pending_requests"):
-        # Above the action items: an unanswered routed request is the one thing
-        # here that a foreman is supposed to be acting on right now.
-        print("  routed requests awaiting the task lead:")
-        for entry in status["pending_requests"]:
-            first = entry["text"].strip().splitlines()[0][:120]
-            print(f"    {entry['at'][:10]} {first} (task={entry['task_id']})")
-    if status["action_items"]:
-        print("  action items:")
-        for entry in status["action_items"]:
-            task = f" task={entry['task_id']}" if entry.get("task_id") else ""
-            gate = " [decision]" if entry.get("kind") in GATE_ACTION_KINDS else ""
-            print(
-                f"    {entry['at'][:10]}{gate} {entry['text']} "
-                f"({entry['source']}{task})"
-            )
-    if status["situation"]:
-        print("  situation:")
-        for entry in status["situation"]:
-            print(f"    {entry['at'][:10]} {entry['text']}")
-    if status.get("feedback"):
-        print("  typed into a worker's session (steering, never an approval):")
-        for entry in status["feedback"]:
-            who = "you (accepted)" if entry.get("author") == "commander" else "unverified"
-            first = (entry["text"].strip().splitlines() or [""])[0][:100]
-            print(
-                f"    {entry['at'][:10]} {entry['id']} [{who}] {first} "
-                f"(task={entry.get('task_id')} tip={str(entry.get('tip') or '')[:10]})"
-            )
-    if status["unmerged"]:
-        print("  unmerged:")
-        for entry in status["unmerged"]:
-            print(f"    [{entry['status']}] {entry['task_id']} {entry['brief']}")
-    if status["needs_attention"]:
-        print("  needs attention:")
-        for entry in status["needs_attention"]:
-            print(f"    {entry['worker_id']} [{entry['verdict']}] {entry['detail']}")
-    if status["evidence"]:
-        print("  unresolved failures (evidence kept):")
-        for entry in status["evidence"]:
-            signature = entry["signatures"][-1] if entry["signatures"] else "no signature"
-            print(f"    {entry['task_id']} [{entry['task_status']}] {signature[:90]}")
+
+    def section(title: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Every list here grows with the project's age; the newest few are
+        # what a reader acts on, and the count says the rest exists.
+        shown, hidden = newest(entries, None if show_all else STATUS_LIST_SHOWN)
+        if entries:
+            print(f"  {title}:")
+        if hidden:
+            print(f"    ({hidden} older not shown: helm project status {p['id']} --all)")
+        return shown
+
+    # Routed requests come above the action items: an unanswered one is the
+    # one thing here a foreman is supposed to be acting on right now.
+    for entry in section("routed requests awaiting the task lead", status.get("pending_requests") or []):
+        first = (entry["text"].strip().splitlines() or [""])[0][:120]
+        print(f"    {entry['at'][:10]} {first} (task={entry['task_id']})")
+    for entry in section("action items", status["action_items"]):
+        task = f" task={entry['task_id']}" if entry.get("task_id") else ""
+        gate = " [decision]" if entry.get("kind") in GATE_ACTION_KINDS else ""
+        print(
+            f"    {entry['at'][:10]}{gate} {entry['text']} "
+            f"({entry['source']}{task})"
+        )
+    for entry in section("situation", status["situation"]):
+        print(f"    {entry['at'][:10]} {entry['text']}")
+    for entry in section(
+        "typed into a worker's session (steering, never an approval)", status.get("feedback") or []
+    ):
+        who = "you (accepted)" if entry.get("author") == "commander" else "unverified"
+        first = (entry["text"].strip().splitlines() or [""])[0][:100]
+        print(
+            f"    {entry['at'][:10]} {entry['id']} [{who}] {first} "
+            f"(task={entry.get('task_id')} tip={str(entry.get('tip') or '')[:10]})"
+        )
+    for entry in section("unmerged", status["unmerged"]):
+        print(f"    [{entry['status']}] {entry['task_id']} {entry['brief']}")
+    for entry in section("needs attention", status["needs_attention"]):
+        print(f"    {entry['worker_id']} [{entry['verdict']}] {entry['detail']}")
+    for entry in section("unresolved failures (evidence kept)", status["evidence"]):
+        signature = entry["signatures"][-1] if entry["signatures"] else "no signature"
+        print(f"    {entry['task_id']} [{entry['task_status']}] {signature[:90]}")
     if status["grants"]:
         print(f"  standing approvals: {len(status['grants'])}")
     if status["history_entries"]:
@@ -2591,6 +2590,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "status", help="everything needed to take a project over mid-stream"
     )
     status_cmd.add_argument("project_id")
+    status_cmd.add_argument(
+        "--all", action="store_true",
+        help=f"show every entry of each list, not only the newest {STATUS_LIST_SHOWN}",
+    )
     note_cmd = project_commands.add_parser(
         "note", help="record one line of context Helm cannot derive"
     )
@@ -4197,7 +4200,7 @@ def _cmd_project(ctx: _Context, args: argparse.Namespace) -> int | None:
         if removed.get("status_moved_to"):
             print(f"  status record moved to {removed['status_moved_to']}")
     elif args.project_command == "status":
-        _print_project_status(coordinator.project_status(args.project_id))
+        _print_project_status(coordinator.project_status(args.project_id), show_all=args.all)
     elif args.project_command == "domain":
         project = coordinator.set_project_domains(args.project_id, args.domains)
         configured = project.get("domains") or []
