@@ -14,7 +14,9 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
 Flows: doctor, small, reject, gates, rebase, skillsets, review-method,
-archive-during-review, pending, isolation.
+archive-during-review, pending, isolation. `orca` drives the running Orca
+app (a project entry, a task worktree entry, cleanup) and runs only when
+named: `all orca` or `flow <dir> orca`.
 """
 
 from __future__ import annotations
@@ -147,9 +149,11 @@ class Sandbox:
         self.project = self.root / "projects" / PROJECT
         self.evidence = self.path / "evidence"
         self.evidence.mkdir(exist_ok=True)
+        self.presentation = "process"
 
     def helm(self, *args: str, as_worker: str | None = None) -> subprocess.CompletedProcess:
         env = helm_env(self.root)
+        env["HELM_PRESENTATION"] = self.presentation
         if as_worker:
             env["HELM_WORKER_ID"] = as_worker
         proc = run_owned([sys.executable, "-m", "helm", *args], cwd=self.path, env=env)
@@ -571,6 +575,104 @@ def flow_isolation(f: Flow) -> None:
     f.check(project_root == f.sb.project, f"the registered project root is the sandbox's ({project_root})")
 
 
+def orca_cli() -> str | None:
+    found = os.environ.get("HELM_ORCA_BIN") or shutil.which("orca")
+    bundle = "/Applications/Orca.app/Contents/Resources/bin/orca"
+    return found or (bundle if os.access(bundle, os.X_OK) else None)
+
+
+def orca(*args: str) -> dict:
+    """One read-only or Helm-scoped Orca call; never open, focus or --all."""
+    assert not {"open", "--focus", "--all", "--activate"} & set(args), args
+    proc = subprocess.run([orca_cli() or "orca", *args, "--json"], text=True, capture_output=True, timeout=60)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": {"code": "no-json", "message": proc.stderr.strip()}}
+
+
+def flow_orca(f: Flow) -> None:
+    """Against the real Orca: the project is its own entry, its task sits in its worktree entry.
+
+    Opt-in: it registers the sandbox project in the running Orca, so `all`
+    never runs it. Everything it opens is closed or hidden before it returns.
+    """
+    if not orca_cli() or not (orca("status").get("result") or {}).get("runtime", {}).get("reachable"):
+        raise Failed("no reachable Orca: this flow needs the Orca app running")
+    real = os.path.realpath(f.sb.project)
+    before = {r["id"]: r for r in (orca("repo", "list").get("result") or {}).get("repos", [])}
+    f.sb.presentation = "orca"
+    ledger_path = f.sb.root / "state" / "orca-terminals.json"
+    task = f.create("add an orca file", "--shape", "small", "--shape-reason", "one new text file")
+    try:
+        f.must("worker", "launch", task, "--command", fake_agent_command(f.sb.root, "work", "orca.txt"),
+               what="worker launched through Orca")
+        record = f.sb.task(task)
+        workspace = os.path.realpath(record["workspace"])
+        worker = f.sb.workers_of(task)[0]
+        f.check(worker.get("presentation") == "orca", f"worker presented in Orca (got {worker.get('presentation')})")
+        repos = {r["id"]: r for r in (orca("repo", "list").get("result") or {}).get("repos", [])}
+        added = [r for rid, r in repos.items() if rid not in before]
+        f.check([os.path.realpath(r["path"]) for r in added] == [real],
+                f"exactly one new Orca entry, the project repository {real}",
+                str([r.get("path") for r in added]))
+        entry = next((r for r in added if os.path.realpath(r["path"]) == real), None)
+        if entry is None:
+            raise Failed("no project entry")
+        f.check(entry.get("kind") == "git" and not entry.get("hiddenAt"),
+                f"the project entry is a visible Git project beside the others (kind={entry.get('kind')})")
+        listed = {os.path.realpath(w["path"]): w for w in
+                  (orca("worktree", "list", "--repo", f"id:{entry['id']}").get("result") or {}).get("worktrees", [])}
+        row = listed.get(workspace) or {}
+        f.check(row.get("branch") == f"refs/heads/{record['branch']}",
+                f"Orca lists the task worktree under the project on branch {record['branch']}",
+                str(sorted(listed)))
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        layout = f.sb.state()["integrations"]["herdr"]["workers"][worker["id"]]
+        shown = (orca("terminal", "show", "--terminal", layout["pane_id"]).get("result") or {}).get("terminal", {})
+        f.check(shown.get("worktreeId") == f"{entry['id']}::{workspace}",
+                "the worker's terminal sits in the task's worktree entry", str(shown.get("worktreeId")))
+        overview = f.sb.state()["integrations"]["herdr"]["projects"][PROJECT]["overview_pane_id"]
+        shown = (orca("terminal", "show", "--terminal", overview).get("result") or {}).get("terminal", {})
+        f.check(shown.get("worktreeId") == f"{entry['id']}::{real}",
+                "the report pane sits on the project's own row", str(shown.get("worktreeId")))
+        readme = Path(workspace) / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "an unstaged line for Orca's diff\n", encoding="utf-8")
+        diff = orca("file", "diff", "--path", "README.md", "--worktree", f"id:{entry['id']}::{workspace}")
+        f.check(diff.get("ok") is True and (diff.get("result") or {}).get("opened") is True,
+                "Orca opens the task worktree's diff in its entry", json.dumps(diff)[:300])
+        git(Path(workspace), "checkout", "--", "README.md")
+        f.check(record["status"] == "completed", f"task completed (status={record['status']})")
+        f.run("worker", "stop", worker["id"], "--reason", "verify-helm orca flow done", what="worker stopped")
+        f.must("task", "cleanup", task, what="task cleanup exits 0")
+        f.check(not Path(workspace).exists(), "Helm removed the task worktree")
+        listed = {os.path.realpath(w["path"]) for w in
+                  (orca("worktree", "list", "--repo", f"id:{entry['id']}").get("result") or {}).get("worktrees", [])}
+        f.check(workspace not in listed, "cleanup removed the task's Orca entry with its worktree")
+        f.run("herdr", "cleanup-project", PROJECT, what="closing the project's space")
+        after = {r["id"]: r for r in (orca("repo", "list").get("result") or {}).get("repos", [])}
+        f.check(bool(after.get(entry["id"], {}).get("hiddenAt")), "the project entry Helm added is hidden")
+        untouched = all(
+            (after.get(rid, {}).get("hiddenAt"), after.get(rid, {}).get("externalWorktreeVisibility"))
+            == (r.get("hiddenAt"), r.get("externalWorktreeVisibility"))
+            for rid, r in before.items()
+        )
+        f.check(untouched, f"none of the {len(before)} entries Helm did not add changed")
+    finally:
+        live = []
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
+        handles = list(ledger.get("panes", {})) + [h for h in [(ledger.get("sender") or {}).get("handle")] if h]
+        for handle in handles:
+            terminal = (orca("terminal", "show", "--terminal", handle).get("result") or {}).get("terminal") or {}
+            if terminal.get("connected") and not terminal.get("orphaned"):
+                live.append(handle)
+                orca("terminal", "close", "--terminal", handle)
+        f.check(not live, f"every terminal Helm opened in Orca was closed ({len(handles)} recorded)", str(live))
+        for home in ledger.get("homes", {}).values():
+            if home.get("owned") and home.get("repo_id"):
+                orca("repo", "hide", "--repo", f"id:{home['repo_id']}")
+
+
 FLOWS = {
     "doctor": flow_doctor,
     "small": flow_small,
@@ -583,12 +685,14 @@ FLOWS = {
     "pending": flow_pending,
     "isolation": flow_isolation,
 }
+#: Flows that drive a real host app; run only when named, never by `all`.
+HOST_FLOWS = {"orca": flow_orca}
 
 
 def run_flow(sb: Sandbox, name: str) -> bool:
     flow = Flow(name, sb)
     try:
-        FLOWS[name](flow)
+        {**FLOWS, **HOST_FLOWS}[name](flow)
     except Failed as exc:
         flow.check(False, f"aborted: {exc}")
     print(f"FLOW {name} {'PASS' if flow.failures == 0 else 'FAIL'}")
@@ -698,7 +802,7 @@ def main(argv: list[str]) -> int:
     if command == "fake-agent":
         return fake_agent(rest)
     if command == "flows":
-        print(" ".join(FLOWS))
+        print(" ".join([*FLOWS, *HOST_FLOWS]))
         return 0
     if command == "new":
         print(f"SANDBOX={new_sandbox(rest[0] if rest else None)}")
@@ -715,9 +819,9 @@ def main(argv: list[str]) -> int:
     if command == "flow":
         sb = Sandbox(Path(rest[0]))
         names = rest[1:] or list(FLOWS)
-        unknown = [n for n in names if n not in FLOWS]
+        unknown = [n for n in names if n not in FLOWS and n not in HOST_FLOWS]
         if unknown:
-            raise SystemExit(f"unknown flow(s): {unknown}; known: {' '.join(FLOWS)}")
+            raise SystemExit(f"unknown flow(s): {unknown}; known: {' '.join([*FLOWS, *HOST_FLOWS])}")
         return 0 if all([run_flow(sb, n) for n in names]) else 1
     if command == "teardown":
         keep = teardown(Path(rest[0]), Path(rest[1]) if len(rest) > 1 else None)
