@@ -119,6 +119,7 @@ ROOT_CHECKS = (
     "root.profiles",
     "root.runtimes",
     "root.herdr",
+    "root.orca",
     "root.authority",
 )
 PROJECT_CHECKS = (
@@ -507,6 +508,7 @@ class _Doctor:
         self._check_profiles()
         self._check_runtimes()
         self._check_herdr()
+        self._check_orca()
         self._check_watchdog()
         self._check_authority()
         return self._state_ok
@@ -1645,9 +1647,63 @@ class _Doctor:
             hint = " (herdr is installed but HERDR_ENV is not set)"
         elif hc_present:
             hint = " (hc is installed: run Helm inside an hc terminal, or set HELM_HC=1)"
+        from .herdr import presentation_choice
+
+        chosen, _ = presentation_choice()
+        where = "the process launcher" if chosen == "process" else chosen
+        self.ok("root.herdr", f"Herdr is not in use here; workers start through {where}" + hint)
+
+    def _check_orca(self) -> None:
+        """Orca readiness, and which presentation host this session picks and why.
+
+        Orca is asked only when the session wants it: run inside an Orca
+        terminal, or `HELM_PRESENTATION=orca`. Being installed is never enough.
+        """
+        from .herdr import presentation_choice
+        from .orca import OrcaClient, inside_orca, orca_executable
+
+        explicit = os.environ.get("HELM_PRESENTATION", "").strip().lower()
+        if explicit and explicit not in ("herdr", "hc", "orca", "process"):
+            self.error(
+                "root.orca",
+                f"HELM_PRESENTATION={explicit} is not a presentation host",
+                "use herdr, hc, orca or process, or unset it to detect",
+            )
+            return
+        wanted = explicit == "orca" or (not explicit and inside_orca())
+        executable = orca_executable()
+        if not wanted:
+            chosen, reason = presentation_choice()
+            hint = " (Orca is installed: run Helm in an Orca terminal to use it)" if executable else ""
+            self.ok("root.orca", f"Orca is not in use here; presentation: {chosen} ({reason}){hint}")
+            return
+        if not executable:
+            self.error(
+                "root.orca",
+                "this session wants Orca but no orca CLI was found",
+                "register Orca's CLI from the app, or set HELM_ORCA_BIN; Helm "
+                "falls back to the process launcher meanwhile",
+            )
+            return
+        client = OrcaClient(executable)
+        try:
+            reply = client._run(["status"], timeout=10.0)
+        except HelmError as exc:
+            reply = {"result": {}, "error": str(exc)}
+        runtime = (reply.get("result") or {}).get("runtime") or {}
+        if runtime.get("reachable") is not True:
+            self.error(
+                "root.orca",
+                f"Orca did not answer `orca status` ({executable})",
+                "start Orca yourself; Helm never opens it, and falls back to the "
+                "process launcher meanwhile",
+            )
+            return
+        chosen, reason = presentation_choice()
         self.ok(
-            "root.herdr",
-            "Herdr is not in use here; workers start through the process launcher" + hint,
+            "root.orca",
+            f"Orca {runtime.get('appVersion') or '?'} is reachable at {executable}; "
+            f"presentation: {chosen} ({reason})",
         )
 
     def _check_authority(self) -> None:
@@ -2245,6 +2301,7 @@ def report_unopenable_state(
     for check in ("root.domains", "root.profiles", "root.runtimes"):
         doctor._unchecked(check, "Helm state could not be opened")
     doctor._check_herdr()
+    doctor._check_orca()
     doctor._unchecked("root.authority", "Helm state could not be opened")
     if project_id is not None:
         doctor._scope = "project"

@@ -106,12 +106,14 @@ and [docs/worker-protocol.md](docs/worker-protocol.md).
   declined review; it still needs the suite, one review per `helm review`
   run, and a reviewer's APPROVED plus a passing shape check on its current
   tip. Growth re-shapes it and the gates come due before approval or merge.
-- **One Helm-owned Herdr space per project**, reused while it exists; never
-  adopt or manage a space Helm did not create, never touch a user resource,
-  never switch focus. Herdr is usable only when `HERDR_ENV=1` and the `herdr`
-  executable are present; without it the coordinator still delegates through
-  the core process launcher and says presentation was unavailable. See
-  [docs/herdr.md](docs/herdr.md).
+- **One Helm-owned space per project in the presentation host: Herdr or
+  Orca**, reused while it exists; never adopt or manage a space or terminal
+  Helm did not create, never touch a user resource, never switch focus. Helm
+  detects the host it runs inside (`HERDR_ENV=1` with `herdr`, or an Orca
+  terminal that reaches a running Orca); `HELM_PRESENTATION` names one
+  outright. Without one the coordinator still delegates through the core
+  process launcher and says presentation was unavailable. See
+  [docs/herdr.md](docs/herdr.md) and [docs/orca.md](docs/orca.md).
 - **Routing is one hand-off.** `helm route <project-id> "<text>"` makes sure a
   lead is live for the request, pushes it in, and returns. `--ticket` reaches
   the lead already on that work; `--new` appoints one for a separate unit.

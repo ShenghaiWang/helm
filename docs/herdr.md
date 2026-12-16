@@ -5,7 +5,9 @@ pane the commander can open. It is never required for delegation itself —
 without it the worker is still spawned through Helm's core process launcher
 into the same isolated worktree — and Helm treats its resources as things it
 owns only when it created them. Adapter conventions are in
-[agent-adapters.md](agent-adapters.md).
+[agent-adapters.md](agent-adapters.md). Orca is the other presentation host,
+picked when Helm runs inside an Orca terminal; see [orca.md](orca.md) for it
+and for the order a session picks its host in.
 
 ## One workspace per project
 

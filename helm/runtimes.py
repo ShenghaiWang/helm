@@ -927,6 +927,8 @@ def herdr_integration_status(source: Mapping[str, str] | None = None) -> dict[st
     source = os.environ if source is None else source
     if source.get("HERDR_ENV") != "1" or shutil.which("herdr") is None:
         return None
+    if source.get("HELM_PRESENTATION", "").strip().lower() not in ("", "herdr"):
+        return None
     try:
         result = subprocess.run(
             ["herdr", "integration", "status"],
