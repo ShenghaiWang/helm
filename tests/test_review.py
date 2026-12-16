@@ -2960,7 +2960,7 @@ class AReviewerRefusedByItsProviderIsNotWaitedOutTests(HelmTestCase):
             "helm.herdr.time.sleep", side_effect=lambda _s: (on_sleep(), real_sleep(0.005))
         ):
             return adapter._await_terminal(
-                reviewer["id"], after=adapter._message_count(), timeout=0.5, poll=0.0,
+                reviewer["id"], seen=adapter._seen_messages(), timeout=0.5, poll=0.0,
                 output_mark=output_mark, watch_session=True,
             )
 
@@ -3067,13 +3067,13 @@ class AVerdictLandsWhileOtherRecordsAreArchivedTests(HelmTestCase):
         return HerdrAdapter(self.coordinator, FakeHerdr()), reviewer
 
     def _wait_while(self, adapter: HerdrAdapter, reviewer: dict, during) -> dict | None:
-        after = adapter._message_count()
+        seen = adapter._seen_messages()
         once = iter([True])
         with mock.patch(
             "helm.herdr.time.sleep", side_effect=lambda _s: next(once, False) and during()
         ):
             return adapter._await_terminal(
-                reviewer["id"], after=after, timeout=0.5, poll=0.0, watch_session=True,
+                reviewer["id"], seen=seen, timeout=0.5, poll=0.0, watch_session=True,
             )
 
     def test_a_verdict_recorded_after_an_archive_shrinks_the_log_is_seen(self) -> None:
