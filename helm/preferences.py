@@ -89,6 +89,12 @@ KEY_EVIDENCE_STANDARD = "evidence.standard"
 KEY_MODEL_PRICES = "model.prices"
 KEY_SKILL_SETS = "skills.sets"
 KEY_REVIEW_SKILL_SET = "review.skill_set"
+KEY_ORCA_PROJECTS = "orca.register_projects"
+
+#: What `orca.register_projects` takes besides project ids: every project
+#: whose space lives in Orca (the default when unset), or none of them.
+ORCA_PROJECTS_ALL, ORCA_PROJECTS_NONE = "all", "none"
+_PROJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 #: What `execution.turns` understands. "on" runs every worker this root
 #: starts as a series of non-interactive turns that share one agent session
@@ -189,6 +195,12 @@ SUPPORTED_KEYS: dict[str, tuple[bool, str]] = {
         True,
         "engineering skill sets a task lead may name per task with --skill-set "
         "(known: " + ", ".join(SKILL_SETS) + "); default none offered",
+    ),
+    KEY_ORCA_PROJECTS: (
+        True,
+        "which projects whose space lives in Orca get their own Orca project "
+        "entry, with each task's worktree beside it (values: all, none, or "
+        "project ids); default all; a project left out keeps one Helm folder entry",
     ),
     KEY_MODEL_FREE: (
         False,
@@ -342,6 +354,16 @@ class Preferences:
     #: The skill sets a task may name on this root. Empty is the shipped
     #: default: a generic Helm offers no working method at all.
     skill_sets: frozenset[str] = frozenset()
+    #: `orca.register_projects`: None is the shipped default (every project
+    #: whose space lives in Orca); otherwise ("all",), ("none",) or ids.
+    orca_projects: tuple[str, ...] | None = None
+
+    def registers_orca_project(self, project_id: str) -> bool:
+        """Whether a project's Orca space gets its own Orca project entry."""
+        chosen = self.orca_projects
+        if chosen is None or chosen == (ORCA_PROJECTS_ALL,):
+            return True
+        return project_id in chosen
 
     def constraint_for(self, model: str | None) -> tuple[str, frozenset[str]] | None:
         """The family restriction that applies to a model, if any is enabled.
@@ -392,6 +414,8 @@ class Preferences:
             document["evidence"] = {"standard": self.evidence_standard}
         if self.skill_sets:
             document["skills"] = {"sets": sorted(self.skill_sets)}
+        if self.orca_projects is not None:
+            document["orca"] = {"register_projects": list(self.orca_projects)}
         if model:
             document["model"] = model
         review: dict[str, Any] = {}
@@ -466,6 +490,8 @@ class Preferences:
             rows.append((KEY_EVIDENCE_STANDARD, self.evidence_standard))
         if self.skill_sets:
             rows.append((KEY_SKILL_SETS, ", ".join(sorted(self.skill_sets))))
+        if self.orca_projects is not None:
+            rows.append((KEY_ORCA_PROJECTS, ", ".join(self.orca_projects)))
         if self.review_agent:
             rows.append((KEY_REVIEW_AGENT, self.review_agent))
         if self.review_skill_set:
@@ -540,7 +566,8 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
         )
     _reject_unknown(
         document,
-        {"version", "agent", "model", "effort", "execution", "review", "cleanup", "evidence", "skills"},
+        {"version", "agent", "model", "effort", "execution", "review", "cleanup", "evidence", "skills",
+         "orca"},
         "",
         where,
     )
@@ -599,6 +626,14 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
                 f"{KEY_SKILL_SETS} does not enable; enable it first with: helm "
                 f"prefs set {KEY_SKILL_SETS} {' '.join(sorted({*skill_sets, review_skill_set}))}"
             )
+
+    orca = _object(document.get("orca"), "orca", where)
+    _reject_unknown(orca, {"register_projects"}, "orca", where)
+    orca_projects = (
+        _orca_projects(orca["register_projects"], where)
+        if orca.get("register_projects") is not None
+        else None
+    )
 
     cleanup = _object(document.get("cleanup"), "cleanup", where)
     _reject_unknown(cleanup, {"after_merge"}, "cleanup", where)
@@ -700,6 +735,7 @@ def _from_document(document: Any, path: Path | None) -> Preferences:
         execution_turns=execution_turns,
         evidence_standard=evidence_standard,
         skill_sets=skill_sets,
+        orca_projects=orca_projects,
         default_effort=default_effort,
         effort_runtimes=effort_runtimes,
     )
@@ -741,6 +777,28 @@ def _list(value: Any, name: str, where: str) -> list[Any]:
     if not isinstance(value, list):
         raise PreferencesError(f"{name}{where} must be a list of strings")
     return value
+
+
+def _orca_projects(value: Any, where: str) -> tuple[str, ...]:
+    listed = _list(value, KEY_ORCA_PROJECTS, where)
+    if not listed:
+        raise PreferencesError(
+            f"{KEY_ORCA_PROJECTS}{where} must name at least one value; use "
+            f"{ORCA_PROJECTS_NONE} to register no project, or unset it"
+        )
+    bad = [item for item in listed if not isinstance(item, str) or not _PROJECT_ID.fullmatch(item)]
+    if bad:
+        raise PreferencesError(
+            f"{KEY_ORCA_PROJECTS}{where} takes all, none or project ids; "
+            f"not {', '.join(map(repr, bad))}"
+        )
+    words = {ORCA_PROJECTS_ALL, ORCA_PROJECTS_NONE}.intersection(listed)
+    if words and len(listed) > 1:
+        raise PreferencesError(
+            f"{KEY_ORCA_PROJECTS}{where}: {' and '.join(sorted(words))} stands alone, "
+            "never beside project ids"
+        )
+    return tuple(sorted(set(listed)))
 
 
 def _agent_id(value: Any, name: str, where: str) -> str:
@@ -1035,6 +1093,11 @@ def apply(current: Preferences, key: str, values: Iterable[str] | None) -> Prefe
             document.pop("skills", None)
         else:
             document["skills"] = {"sets": sorted(set(listed))}
+    elif key == KEY_ORCA_PROJECTS:
+        if listed is None:
+            document.pop("orca", None)
+        else:
+            document["orca"] = {"register_projects": listed}
     elif key == KEY_REVIEW_AGENT:
         if listed is None:
             review_section.pop("agent", None)
