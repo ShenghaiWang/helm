@@ -667,6 +667,27 @@ class AgentsMixin:
         """Back-compatible alias; the exclusion is no longer review-only."""
         return self.excluded_agents()
 
+    @staticmethod
+    def refuse_same_model_review(author_model: str | None, reviewer_model: str | None) -> None:
+        """Refuse a reviewer that would run on the model its author ran on.
+
+        An independent review means a different model, not merely a different
+        process: a second runtime driving the same model re-runs the same
+        reasoning, and `different-runtime` would label it independent. Only a
+        model both sides name can be compared; a runtime's unnamed default is
+        not guessed. Provider prefixes and case are ignored.
+        """
+        def bare(model: str) -> str:
+            return model.strip().lower().rsplit("/", 1)[-1]
+
+        if author_model and reviewer_model and bare(author_model) == bare(reviewer_model):
+            raise HelmError(
+                f"refusing a review on {reviewer_model}: the author ran on that model, and "
+                "an independent review means a different model, not merely a different "
+                "process. Pass --reviewer-model with another model, or --reviewer-model "
+                "runtime to leave it to the reviewer runtime's own default."
+            )
+
     def pick_reviewer_agent(
         self,
         author_agent_id: str | None,

@@ -2793,7 +2793,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     review = commands.add_parser(
-        "review", help="run an independent reviewer against a task until both agents agree"
+        "review", help="run an independent reviewer, on a model other than the author's, "
+        "against a task's commits (or a read-only task's outputs) until both agents agree"
     )
     review.add_argument("task_id")
     review.add_argument("--reviewer-agent", help="force a reviewer runtime")

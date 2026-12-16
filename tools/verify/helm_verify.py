@@ -14,7 +14,7 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
 Flows: doctor, small, reject, gates, rebase, skillsets, review-method,
-archive-during-review, pending, isolation.
+archive-during-review, pending, isolation, readonly-review.
 """
 
 from __future__ import annotations
@@ -251,8 +251,8 @@ def fake_agent(argv: list[str]) -> int:
     context = json.loads(context_file.read_text(encoding="utf-8"))
     report = shlex.split(context["reporting"]["command"])
 
-    def push(kind: str, text: str) -> None:
-        subprocess.run([*report, "--type", kind, "--text", text], check=True)
+    def push(kind: str, text: str, *extra: str) -> None:
+        subprocess.run([*report, "--type", kind, "--text", text, *extra], check=True)
 
     if mode == "work":
         name = argv[1]
@@ -262,6 +262,11 @@ def fake_agent(argv: list[str]) -> int:
                         "commit", "-qm", f"add {name}"], check=True)
         push("status", f"committed {name}")
         push("result", f"added {name}")
+    elif mode == "report":
+        out = Path(".helm-out") / "report.md"
+        out.write_text(f"findings by {os.environ['HELM_WORKER_ID']}\n", encoding="utf-8")
+        push("artifact", "findings", "--path", str(out))
+        push("result", "report written")
     elif mode == "review":
         push("result", argv[1])
     elif mode == "review-gated":
@@ -571,6 +576,37 @@ def flow_isolation(f: Flow) -> None:
     f.check(project_root == f.sb.project, f"the registered project root is the sandbox's ({project_root})")
 
 
+def flow_readonly_review(f: Flow) -> None:
+    task = f.create("find out how the greeting works", "--read-only")
+    f.must("worker", "launch", task, "--no-herdr", "--command",
+           fake_agent_command(f.sb.root, "report") + " --model claude-opus-5-5", what="fake read-only worker launch")
+    workspace = Path(f.sb.task(task)["workspace"])
+    f.check((workspace / ".helm-out" / "report.md").is_file(), "the read-only worker wrote .helm-out/report.md")
+    f.check(git(f.sb.project, "rev-list", "--count", f"main..{f.sb.task(task)['branch']}") == "0",
+            "the read-only task committed nothing")
+    f.refused("review", task, "--reviewer-agent", "fake-reviewer", "--reviewer-model", "anthropic/claude-opus-5-5",
+              says="the author ran on that model", what="a review on the author's own model is refused")
+    f.check(not [t for t in f.sb.state()["tasks"].values() if t.get("reviews") == task],
+            "the refused review started no reviewer task")
+    f.run("review", task, "--reviewer-agent", "fake-reviewer", "--timeout", "90", expect=0,
+          what="review of the read-only task's outputs exits 0", says="approved")
+    [reviewer] = [t for t in f.sb.state()["tasks"].values() if t.get("reviews") == task]
+    f.check(reviewer.get("review_subject") == "outputs", "the reviewer task records review_subject outputs",
+            str(reviewer.get("review_subject")))
+    f.check([Path(o["path"]).name for o in reviewer.get("review_outputs", [])] == ["report.md"],
+            "the reviewer task lists report.md as its subject", str(reviewer.get("review_outputs")))
+    f.check("OUTPUTS of read-only task" in reviewer["brief"] and "report.md" in reviewer["brief"],
+            "the reviewer brief names the outputs, not a commit")
+    f.check(len(reviewer.get("review_tip") or "") == 64, "the round is pinned to a 64-hex outputs fingerprint",
+            str(reviewer.get("review_tip")))
+    f.refused("task", "approve", task, says="read-only", what="a reviewed read-only task still cannot be approved")
+    empty = f.create("look at nothing", "--read-only")
+    f.must("worker", "launch", empty, "--no-herdr", "--command", fake_agent_command(f.sb.root, "review", "nothing"),
+           what="fake read-only worker that writes nothing")
+    f.refused("review", empty, "--reviewer-agent", "fake-reviewer", "--timeout", "30",
+              says="reported no artifact", what="a read-only task with no outputs is refused")
+
+
 FLOWS = {
     "doctor": flow_doctor,
     "small": flow_small,
@@ -582,6 +618,7 @@ FLOWS = {
     "archive-during-review": flow_archive_during_review,
     "pending": flow_pending,
     "isolation": flow_isolation,
+    "readonly-review": flow_readonly_review,
 }
 
 
