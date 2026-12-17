@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import json
 import re
 import time
 
@@ -17,8 +18,8 @@ from typing import Any, Callable
 
 from ..discovery import _discovery_settings
 from ..errors import HelmError, SafetyError
-from ..paths import canonical
-from ..processes import BusyChild, ProcessRow, busy_child, process_table
+from ..paths import _write_private_text, canonical
+from ..processes import ProcessRow, ToolActivity, process_table, tool_activity
 from ..values import _dt_now, _parse_iso, _safe_text, now, project_glyph
 
 
@@ -175,20 +176,48 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
     BUSY_CEILING_SECONDS = 90 * 60.0
 
     #: A process below the worker's session counts as its tool only when it
-    #: started this long after the session; see `busy_child`.
+    #: started this long after the session; see `tool_activity`.
     BUSY_SETTLE_SECONDS = 60.0
 
-    #: The share of one core a tool must use across the sample to count. A
-    #: timer wakeup in an idle process is a few milliseconds.
+    #: The share of one core a tool's processes must use across the sample to
+    #: count. A timer wakeup in an idle process is a few milliseconds.
     BUSY_CPU_SHARE = 0.2
 
     #: The window between the two samples of the process table.
     BUSY_SAMPLE_SECONDS = 1.0
 
-    def _busy_child(
+    #: How long a tool run last seen working stays busy while it is still
+    #: running. One second of a test suite can fall between two files or on a
+    #: wait for disk, and a verdict that flaps on that is an alarm nobody
+    #: trusts; a run that has done nothing for this long is idle.
+    BUSY_HOLD_SECONDS = 10 * 60.0
+
+    BUSY_RECORD = "busy.json"
+
+    def _busy_idle_for(self, worker: dict[str, Any], tool: ToolActivity) -> float | None:
+        """Seconds since this tool run was last seen working, or None if never.
+
+        Kept per worker beside its log and keyed by the run's anchor pid, so
+        a later run never inherits an earlier one's work. Best-effort: a
+        record that cannot be written or read only costs the hold.
+        """
+        path = self.store.directory / "workers" / str(worker.get("id")) / self.BUSY_RECORD
+        if tool.active:
+            with contextlib.suppress(OSError):
+                _write_private_text(path, json.dumps({"anchor": tool.anchor, "seen_at": time.time()}))
+            return 0.0
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["anchor"] == tool.anchor:
+                return max(0.0, time.time() - float(record["seen_at"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _tool_activity(
         self, worker: dict[str, Any], samples: dict[str, Any]
-    ) -> BusyChild | None:
-        """The command a silent worker is waiting on, if it is using CPU.
+    ) -> ToolActivity | None:
+        """The command a silent worker is waiting on, if one is running.
 
         Silence from an agent blocked on its own long test run is
         indistinguishable from death by output alone, and every one was
@@ -213,7 +242,7 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
             time.sleep(self.BUSY_SAMPLE_SECONDS)
             samples["after"] = process_table()
             samples["window"] = max(time.monotonic() - started, self.BUSY_SAMPLE_SECONDS)
-        return busy_child(
+        return tool_activity(
             root,
             before,
             samples["after"],
@@ -566,33 +595,49 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
                     output_idle is not None
                     and output_idle <= threshold * self.LIVE_SILENCE_GRACE
                 )
-                busy = (
+                tool = (
                     None
                     if alive is False or (alive is True and within_grace)
-                    else self._busy_child(worker, samples)
+                    else self._tool_activity(worker, samples)
                 )
+                idle_for = None if tool is None else self._busy_idle_for(worker, tool)
+                held = idle_for is not None and idle_for <= self.BUSY_HOLD_SECONDS
                 if alive is True and within_grace:
                     verdict, detail = (
                         "working",
                         f"alive but silent for {int(output_idle)}s; the provider "
                         "confirms the session, so this is a long model call",
                     )
-                elif busy is not None and output_idle <= self.BUSY_CEILING_SECONDS:
+                elif held and output_idle <= self.BUSY_CEILING_SECONDS:
                     verdict, detail = (
                         "busy",
-                        f"busy: running {busy.command} for {self._span(busy.running_seconds)}; "
+                        f"busy: running {tool.command} for {self._span(tool.running_seconds)}; "
                         f"silent for {int(output_idle)}s while a command it started "
-                        "is using CPU",
+                        + (
+                            "is working"
+                            if idle_for == 0
+                            else f"is still running and last worked {self._span(idle_for)} ago"
+                        ),
                     )
                 else:
                     detail = (
                         f"no protocol message and no terminal output for {int(output_idle)}s"
                     )
-                    if busy is not None:
+                    if held:
                         detail += (
-                            f"; it is still running {busy.command} "
-                            f"({self._span(busy.running_seconds)}) past the "
+                            f"; it is still running {tool.command} "
+                            f"({self._span(tool.running_seconds)}) past the "
                             f"{self._span(self.BUSY_CEILING_SECONDS)} busy ceiling"
+                        )
+                    elif tool is not None:
+                        detail += (
+                            f"; {tool.command}, which it started "
+                            f"{self._span(tool.running_seconds)} ago, is running but "
+                            + (
+                                "has not been seen working"
+                                if idle_for is None
+                                else f"has done no work for {self._span(idle_for)}"
+                            )
                         )
                     if alive is True:
                         # SAY THE PROXY, NEVER THE CONCLUSION. What was checked

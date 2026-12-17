@@ -94,9 +94,18 @@ class ProcessRow:
 
 
 @dataclass(frozen=True)
-class BusyChild:
+class ToolActivity:
+    """What the processes a session started late did across one sample window.
+
+    `anchor` is the oldest of them still running, the tool run's identity
+    from one pass to the next; `running_seconds` is its age. `active` is
+    whether the run did work inside the window.
+    """
+
+    anchor: int
     command: str
     running_seconds: float
+    active: bool
 
 
 def _clock_seconds(text: str) -> float | None:
@@ -150,7 +159,38 @@ def process_table() -> dict[int, ProcessRow]:
     return rows
 
 
-def busy_child(
+def _late_processes(
+    root: int, table: dict[int, ProcessRow], settle_seconds: float, session_depth: int
+) -> dict[int, ProcessRow]:
+    """Every process below a session of `root` that started well after it.
+
+    The session is the process `session_depth` levels below `root`: the root
+    itself for an agent or a runner that is one, its children for a turns
+    runner, which starts a fresh agent every turn. What starts with a session
+    -- the agent under a wrapper, its MCP servers -- is the session, and an
+    agent idling at a prompt still ticks.
+    """
+    if root not in table:
+        return {}
+    children: dict[int, list[int]] = {}
+    for row in table.values():
+        children.setdefault(row.ppid, []).append(row.pid)
+    sessions = [root]
+    for _ in range(session_depth):
+        sessions = [child for pid in sessions for child in children.get(pid, [])]
+    late: dict[int, ProcessRow] = {}
+    for session in sessions:
+        settled = table[session].elapsed_seconds - settle_seconds
+        pending = list(children.get(session, []))
+        while pending:
+            pid = pending.pop()
+            pending.extend(children.get(pid, []))
+            if table[pid].elapsed_seconds <= settled:
+                late[pid] = table[pid]
+    return late
+
+
+def tool_activity(
     root: int,
     before: dict[int, ProcessRow],
     after: dict[int, ProcessRow],
@@ -159,42 +199,43 @@ def busy_child(
     settle_seconds: float,
     min_share: float,
     session_depth: int = 0,
-) -> BusyChild | None:
-    """The busiest command below `root` using CPU between two table samples.
+) -> ToolActivity | None:
+    """What a session's late-started processes did between two table samples.
 
-    The session is the process `session_depth` levels below `root`: the root
-    itself for an agent or a runner that is one, its children for a turns
-    runner, which starts a fresh agent every turn. A process counts only
-    when it started `settle_seconds` or more after its session, because what
-    starts with a session -- the agent under a wrapper, its MCP servers --
-    is the session, and an agent idling at a prompt still ticks. It must
-    also have used `min_share` of a core across the window: a timer wakeup
-    is not work.
+    None when no such process is running at the second sample. The run is
+    active when the whole late subtree used `min_share` of a core across the
+    window, or when one of its long-lived processes started or reaped a child
+    inside it. A test runner's pool forks a worker per file and idles its own
+    main process, so no single process need be busy, or even exist in both
+    samples, while the suite runs; and a child that came and went between
+    the samples took its CPU time with it. A process the session itself
+    starts and reaps is not counted as churn, because an agent at its prompt
+    may run housekeeping commands of its own.
     """
-    if root not in after:
+    now = _late_processes(root, after, settle_seconds, session_depth)
+    if not now:
         return None
-    children: dict[int, list[int]] = {}
-    for row in after.values():
-        children.setdefault(row.ppid, []).append(row.pid)
-    sessions = [root]
-    for _ in range(session_depth):
-        sessions = [child for pid in sessions for child in children.get(pid, [])]
-    busiest: tuple[float, ProcessRow] | None = None
-    for session in sessions:
-        settled = after[session].elapsed_seconds - settle_seconds
-        pending = list(children.get(session, []))
-        while pending:
-            pid = pending.pop()
-            pending.extend(children.get(pid, []))
-            row, earlier = after[pid], before.get(pid)
-            if earlier is None or row.elapsed_seconds > settled:
-                continue
-            burned = row.cpu_seconds - earlier.cpu_seconds
-            if burned >= min_share * window_seconds and (busiest is None or burned > busiest[0]):
-                busiest = (burned, row)
-    if busiest is None:
-        return None
-    return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)
+    then = _late_processes(root, before, settle_seconds, session_depth)
+    lasting = {pid for pid in now if pid in before}
+    burned = {
+        pid: max(0.0, row.cpu_seconds - (before[pid].cpu_seconds if pid in lasting else 0.0))
+        for pid, row in now.items()
+    }
+    churned = any(
+        row.ppid in lasting
+        for rows, other in ((now, before), (then, after))
+        for pid, row in rows.items()
+        if pid not in other
+    )
+    anchor = max(now.values(), key=lambda row: (row.elapsed_seconds, -row.pid))
+    busiest = max((now[pid] for pid in lasting), key=lambda row: burned[row.pid], default=anchor)
+    named = busiest if burned[busiest.pid] > 0 else anchor
+    return ToolActivity(
+        anchor=anchor.pid,
+        command=named.command,
+        running_seconds=anchor.elapsed_seconds,
+        active=churned or sum(burned.values()) >= min_share * window_seconds,
+    )
 
 
 def _command_of(pid: int) -> str | None:
