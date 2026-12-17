@@ -1661,12 +1661,23 @@ class LiveButSilentWorkerTests(HelmTestCase):
         with self._tree(worker, tool_cpu=(400.0, 401.0)):
             self.assertEqual(self._verdict(worker)["verdict"], "busy")
         record = json.loads(self._busy_record(worker).read_text())
-        record["anchor"] += 1000
+        record["pids"] = [pid + 1000 for pid in record["pids"]]
         self._busy_record(worker).write_text(json.dumps(record))
         with self._tree(worker, tool_cpu=(401.0, 401.0)):
             entry = self._verdict(worker)
         self.assertEqual(entry["verdict"], "stalled", entry["detail"])
         self.assertIn("has not been seen working", entry["detail"])
+
+    def test_an_unreadable_record_buys_no_hold(self) -> None:
+        worker = self._paneless("suite-corrupt")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        record = self._busy_record(worker).read_text().replace('"seen_at": ', '"seen_at": NaN, "was": ')
+        self._busy_record(worker).write_text(record)
+        with self._tree(worker, tool_cpu=(401.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
 
     def test_a_finished_run_leaves_nothing_to_hold(self) -> None:
         """The agent idle at its prompt with no command left is a stall."""

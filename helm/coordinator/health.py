@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import json
+import math
 import re
 import time
 
@@ -197,19 +198,24 @@ class HealthMixin:    #: How long a queued prompt may sit before its runner is c
     def _busy_idle_for(self, worker: dict[str, Any], tool: ToolActivity) -> float | None:
         """Seconds since this tool run was last seen working, or None if never.
 
-        Kept per worker beside its log and keyed by the run's anchor pid, so
-        a later run never inherits an earlier one's work. Best-effort: a
-        record that cannot be written or read only costs the hold.
+        Kept per worker beside its log with the run's pids, and held only
+        while one of them is still running: a wrapper exiting mid-run keeps
+        the hold, a later run never inherits an earlier one's work.
+        Best-effort: a record that cannot be written or read only costs the
+        hold.
         """
         path = self.store.directory / "workers" / str(worker.get("id")) / self.BUSY_RECORD
         if tool.active:
-            with contextlib.suppress(OSError):
-                _write_private_text(path, json.dumps({"anchor": tool.anchor, "seen_at": time.time()}))
+            with contextlib.suppress(OSError, HelmError):
+                _write_private_text(
+                    path, json.dumps({"pids": sorted(tool.pids), "seen_at": time.time()})
+                )
             return 0.0
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-            if record["anchor"] == tool.anchor:
-                return max(0.0, time.time() - float(record["seen_at"]))
+            seen_at = float(record["seen_at"])
+            if math.isfinite(seen_at) and tool.pids & set(record["pids"]):
+                return max(0.0, time.time() - seen_at)
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None
