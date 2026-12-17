@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 def _process_parents(pid: int) -> list[int]:
@@ -94,9 +98,18 @@ class ProcessRow:
 
 
 @dataclass(frozen=True)
-class BusyChild:
+class ToolActivity:
+    """What the processes a session started late did across one sample window.
+
+    `pids` are those still running, the run's identity from one pass to the
+    next; `running_seconds` is the age of the oldest. `active` is whether
+    the run did work inside the window.
+    """
+
+    pids: frozenset[int]
     command: str
     running_seconds: float
+    active: bool
 
 
 def _clock_seconds(text: str) -> float | None:
@@ -113,18 +126,64 @@ def _clock_seconds(text: str) -> float | None:
 
 def _linux_cpu_seconds(pid: int) -> float | None:
     # procps prints cpu time in whole seconds, too coarse to see a one-second
-    # sample move; /proc has it in clock ticks.
+    # sample move; /proc has it in clock ticks, with the reaped children's
+    # beside the process's own.
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
         fields = stat[stat.rindex(")") + 2 :].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return sum(int(field) for field in fields[11:15]) / os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError):
         return None
 
 
+class _RusageInfoV2(ctypes.Structure):
+    # <libproc.h> rusage_info_v2: a uuid, then 18 counters; the reaped
+    # children's user and system time are the 11th and 12th.
+    _fields_ = [("uuid", ctypes.c_uint8 * 16), ("counters", ctypes.c_uint64 * 18)]
+
+
+class _MachTimebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+@functools.cache
+def _darwin_rusage() -> tuple[Any, float] | None:
+    """`proc_pid_rusage` and the seconds in one of its ticks, or None."""
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        timebase = _MachTimebase()
+        if system.mach_timebase_info(ctypes.byref(timebase)) != 0 or not timebase.denom:
+            return None
+        return libproc.proc_pid_rusage, timebase.numer / timebase.denom / 1e9
+    except (OSError, AttributeError):
+        return None
+
+
+def _darwin_reaped_seconds(pid: int) -> float:
+    """CPU time of the children `pid` has reaped; 0.0 when it cannot be read.
+
+    macOS `ps` counts a process's own time only, and its `-S` no longer adds
+    the children's, so a burst that starts and ends between two samples is
+    invisible to it. The kernel still sums it into the parent.
+    """
+    rusage = _darwin_rusage()
+    if rusage is None:
+        return 0.0
+    call, tick = rusage
+    info = _RusageInfoV2()
+    if call(pid, 2, ctypes.byref(info)) != 0:
+        return 0.0
+    return (info.counters[10] + info.counters[11]) * tick
+
 
 def process_table() -> dict[int, ProcessRow]:
-    """Every process, or {} when the table cannot be read."""
+    """Every process, or {} when the table cannot be read.
+
+    A row's CPU time includes the children the process has reaped, so the
+    work of a child that came and went between two samples still shows, on
+    its parent.
+    """
     try:
         listing = subprocess.run(
             ["ps", "-Ao", "pid=,ppid=,time=,etime=,comm="],
@@ -136,6 +195,7 @@ def process_table() -> dict[int, ProcessRow]:
     except (OSError, subprocess.SubprocessError):
         return {}
     linux = Path("/proc/self/stat").exists()
+    darwin = sys.platform == "darwin"
     rows: dict[int, ProcessRow] = {}
     for line in listing.splitlines():
         fields = line.split(None, 4)
@@ -146,11 +206,44 @@ def process_table() -> dict[int, ProcessRow]:
         elapsed = _clock_seconds(fields[3])
         if cpu is None or elapsed is None:
             continue
+        if darwin:
+            cpu += _darwin_reaped_seconds(pid)
         rows[pid] = ProcessRow(pid, int(fields[1]), cpu, elapsed, Path(fields[4].strip()).name)
     return rows
 
 
-def busy_child(
+def _late_processes(
+    root: int, table: dict[int, ProcessRow], settle_seconds: float, session_depth: int
+) -> dict[int, ProcessRow]:
+    """Every process below a session of `root` that started well after it.
+
+    The session is the process `session_depth` levels below `root`: the root
+    itself for an agent or a runner that is one, its children for a turns
+    runner, which starts a fresh agent every turn. What starts with a session
+    -- the agent under a wrapper, its MCP servers -- is the session, and an
+    agent idling at a prompt still ticks.
+    """
+    if root not in table:
+        return {}
+    children: dict[int, list[int]] = {}
+    for row in table.values():
+        children.setdefault(row.ppid, []).append(row.pid)
+    sessions = [root]
+    for _ in range(session_depth):
+        sessions = [child for pid in sessions for child in children.get(pid, [])]
+    late: dict[int, ProcessRow] = {}
+    for session in sessions:
+        settled = table[session].elapsed_seconds - settle_seconds
+        pending = list(children.get(session, []))
+        while pending:
+            pid = pending.pop()
+            pending.extend(children.get(pid, []))
+            if table[pid].elapsed_seconds <= settled:
+                late[pid] = table[pid]
+    return late
+
+
+def tool_activity(
     root: int,
     before: dict[int, ProcessRow],
     after: dict[int, ProcessRow],
@@ -159,42 +252,34 @@ def busy_child(
     settle_seconds: float,
     min_share: float,
     session_depth: int = 0,
-) -> BusyChild | None:
-    """The busiest command below `root` using CPU between two table samples.
+) -> ToolActivity | None:
+    """What a session's late-started processes did between two table samples.
 
-    The session is the process `session_depth` levels below `root`: the root
-    itself for an agent or a runner that is one, its children for a turns
-    runner, which starts a fresh agent every turn. A process counts only
-    when it started `settle_seconds` or more after its session, because what
-    starts with a session -- the agent under a wrapper, its MCP servers --
-    is the session, and an agent idling at a prompt still ticks. It must
-    also have used `min_share` of a core across the window: a timer wakeup
-    is not work.
+    None when no such process is running at the second sample. The run is
+    active when the whole late subtree used `min_share` of a core across the
+    window, counting a process born inside it whole and, through its parent,
+    a child reaped inside it. A test runner's pool forks a worker per file
+    and idles its own main process, so no single process need be busy, or
+    even exist in both samples, while the suite runs. A `sleep` in a polling
+    loop costs nothing, so a leftover watcher is not work.
     """
-    if root not in after:
+    now = _late_processes(root, after, settle_seconds, session_depth)
+    if not now:
         return None
-    children: dict[int, list[int]] = {}
-    for row in after.values():
-        children.setdefault(row.ppid, []).append(row.pid)
-    sessions = [root]
-    for _ in range(session_depth):
-        sessions = [child for pid in sessions for child in children.get(pid, [])]
-    busiest: tuple[float, ProcessRow] | None = None
-    for session in sessions:
-        settled = after[session].elapsed_seconds - settle_seconds
-        pending = list(children.get(session, []))
-        while pending:
-            pid = pending.pop()
-            pending.extend(children.get(pid, []))
-            row, earlier = after[pid], before.get(pid)
-            if earlier is None or row.elapsed_seconds > settled:
-                continue
-            burned = row.cpu_seconds - earlier.cpu_seconds
-            if burned >= min_share * window_seconds and (busiest is None or burned > busiest[0]):
-                busiest = (burned, row)
-    if busiest is None:
-        return None
-    return BusyChild(busiest[1].command, busiest[1].elapsed_seconds)
+    lasting = {pid for pid in now if pid in before}
+    burned = {
+        pid: max(0.0, row.cpu_seconds - (before[pid].cpu_seconds if pid in lasting else 0.0))
+        for pid, row in now.items()
+    }
+    anchor = max(now.values(), key=lambda row: (row.elapsed_seconds, -row.pid))
+    busiest = max((now[pid] for pid in lasting), key=lambda row: burned[row.pid], default=anchor)
+    named = busiest if burned[busiest.pid] > 0 else anchor
+    return ToolActivity(
+        pids=frozenset(now),
+        command=named.command,
+        running_seconds=anchor.elapsed_seconds,
+        active=sum(burned.values()) >= min_share * window_seconds,
+    )
 
 
 def _command_of(pid: int) -> str | None:

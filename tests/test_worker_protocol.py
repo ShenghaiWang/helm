@@ -1536,7 +1536,7 @@ class LiveButSilentWorkerTests(HelmTestCase):
     def _tree(self, worker, *, tool_cpu: tuple[float, float], tool_age: float = 2_100):
         """Two samples of the process table: the worker's MCP server ticking, its tool running.
 
-        Whatever `_busy_child` would read from `ps`, in the order it reads it.
+        Whatever `_tool_activity` would read from `ps`, in the order it reads it.
         """
         from helm.processes import ProcessRow
 
@@ -1621,6 +1621,81 @@ class LiveButSilentWorkerTests(HelmTestCase):
             entry = self._verdict(worker)
         self.assertEqual(entry["verdict"], "stalled", entry["detail"])
         self.assertNotIn("busy", entry["detail"])
+
+    def _busy_record(self, worker) -> Path:
+        return Path(worker["log_file"]).parent / "busy.json"
+
+    def test_a_run_seen_working_stays_busy_through_an_idle_sample(self) -> None:
+        """A suite between two files, or waiting on disk, idles for a second.
+
+        Flapping to stalled on that second is the alarm that cried wolf on a
+        twenty-five minute vitest run.
+        """
+        worker = self._paneless("suite-gap")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        with self._tree(worker, tool_cpu=(401.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "busy", entry["detail"])
+        self.assertIn("is still running and last worked", entry["detail"])
+
+    def test_a_run_idle_past_the_hold_is_stalled(self) -> None:
+        worker = self._paneless("suite-hung")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        record = json.loads(self._busy_record(worker).read_text())
+        record["seen_at"] -= 11 * 60
+        self._busy_record(worker).write_text(json.dumps(record))
+        with self._tree(worker, tool_cpu=(401.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+        self.assertIn("zsh, which it started 35m ago, is running but has done no work for 11m",
+                      entry["detail"])
+
+    def test_the_hold_belongs_to_one_run_not_the_next(self) -> None:
+        """A new idle command must not inherit the last run's work."""
+        worker = self._paneless("suite-next")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        record = json.loads(self._busy_record(worker).read_text())
+        record["pids"] = [pid + 1000 for pid in record["pids"]]
+        self._busy_record(worker).write_text(json.dumps(record))
+        with self._tree(worker, tool_cpu=(401.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+        self.assertIn("has not been seen working", entry["detail"])
+
+    def test_an_unreadable_record_buys_no_hold(self) -> None:
+        worker = self._paneless("suite-corrupt")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        record = self._busy_record(worker).read_text().replace('"seen_at": ', '"seen_at": NaN, "was": ')
+        self._busy_record(worker).write_text(record)
+        with self._tree(worker, tool_cpu=(401.0, 401.0)):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+
+    def test_a_finished_run_leaves_nothing_to_hold(self) -> None:
+        """The agent idle at its prompt with no command left is a stall."""
+        from helm.processes import ProcessRow
+
+        worker = self._paneless("suite-done")
+        self._age(worker, 2_000)
+        with self._tree(worker, tool_cpu=(400.0, 401.0)):
+            self.assertEqual(self._verdict(worker)["verdict"], "busy")
+        root = worker["pid"]
+        bare = {
+            root: ProcessRow(root, 1, 30.0, 10_000.0, "claude"),
+            root + 1: ProcessRow(root + 1, root, 1.0, 9_995.0, "node"),
+        }
+        with self._tables([bare, bare]):
+            entry = self._verdict(worker)
+        self.assertEqual(entry["verdict"], "stalled", entry["detail"])
+        self.assertNotIn("running", entry["detail"])
 
     def test_busy_buys_a_long_ceiling_not_silence_forever(self) -> None:
         worker = self._paneless("spinning")
