@@ -14,7 +14,7 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
 Flows: doctor, small, reject, gates, rebase, skillsets, review-method,
-archive-during-review, pending, isolation. `orca` drives the running Orca
+archive-during-review, pending, isolation, read-only-rounds. `orca` drives the running Orca
 app (a project entry, a task worktree entry, cleanup) and runs only when
 named: `all orca` or `flow <dir> orca`.
 """
@@ -268,6 +268,14 @@ def fake_agent(argv: list[str]) -> int:
         push("result", f"added {name}")
     elif mode == "review":
         push("result", argv[1])
+    elif mode == "report":
+        task = next(json.loads(s["content"]) for s in context["context_sections"] if s.get("kind") == "task")
+        try:
+            (Path(task["output_dir"]) / argv[1]).write_text(
+                f"written by {os.environ['HELM_WORKER_ID']}\n", encoding="utf-8")
+            push("result", f"VERDICT: APPROVED -- report at {task['output_dir']}/{argv[1]}")
+        except OSError as error:
+            push("result", f"VERDICT: BLOCKED -- could not write {argv[1]}: {error}")
     elif mode == "review-gated":
         # argv: gate file, then the verdict. Reports only once the harness opens the gate.
         gate = Path(argv[1])
@@ -575,6 +583,33 @@ def flow_isolation(f: Flow) -> None:
     f.check(project_root == f.sb.project, f"the registered project root is the sandbox's ({project_root})")
 
 
+def flow_read_only_rounds(f: Flow) -> None:
+    task = f.create("review it and report, change nothing", "--read-only")
+    output = workspace = None
+    first = ""
+    for round_, name in enumerate(("review-round1.md", "review-round2.md"), start=1):
+        if round_ > 1:
+            f.must("task", "continue", task, "--read-only", "--brief", f"re-review, round {round_}",
+                   what=f"round {round_} opened read-only on the same task")
+        f.must("worker", "launch", task, "--no-herdr",
+               "--command", fake_agent_command(f.sb.root, "report", name), what=f"round {round_} worker launch")
+        workspace = Path(f.sb.task(task)["workspace"])
+        output = workspace / ".helm-out"
+        results = [m.get("text", "") for m in f.sb.state().get("messages", [])
+                   if m.get("task_id") == task and m.get("kind") == "result"]
+        f.check(len(results) == round_ and "APPROVED" in results[-1],
+                f"round {round_} worker wrote its report where Helm told it",
+                results[-1] if results else "no result")
+        f.check((output / name).is_file(), f"{name} exists in the assigned output dir")
+        if round_ == 1:
+            first = (output / name).read_text(encoding="utf-8")
+    f.check(first.startswith("written by w-") and (output / "review-round1.md").read_text(encoding="utf-8") == first,
+            "round 1's report is byte-identical after round 2")
+    tracked = [p for p in workspace.iterdir() if p.is_file()]
+    f.check(bool(tracked) and not any(os.access(p, os.W_OK) for p in tracked),
+            "the reviewed tree stays write-locked", str(tracked))
+
+
 def orca_cli() -> str | None:
     found = os.environ.get("HELM_ORCA_BIN") or shutil.which("orca")
     bundle = "/Applications/Orca.app/Contents/Resources/bin/orca"
@@ -684,6 +719,7 @@ FLOWS = {
     "archive-during-review": flow_archive_during_review,
     "pending": flow_pending,
     "isolation": flow_isolation,
+    "read-only-rounds": flow_read_only_rounds,
 }
 #: Flows that drive a real host app; run only when named, never by `all`.
 HOST_FLOWS = {"orca": flow_orca}

@@ -1192,7 +1192,8 @@ class LifecycleMixin:
             if read_only:
                 # After submodules, not before: populating one writes into the
                 # worktree, and locking first would only make that fail too.
-                self._lock_down_read_only_workspace(task_id)
+                workspace = canonical(self._task(self.store.load(), task_id)["workspace"])
+                self._set_workspace_writable(workspace, writable=False)
         return task
     def _populate_submodules(self, task_id: str) -> None:
         """Fill a fresh worktree's submodules from Helm's own process.
@@ -1242,9 +1243,7 @@ class LifecycleMixin:
                 {"submodules_pending": len(pending)},
             )
     @classmethod
-    def _set_workspace_writable(
-        cls, workspace: Path, *, writable: bool, exclude: Path | None = None
-    ) -> None:
+    def _set_workspace_writable(cls, workspace: Path, *, writable: bool) -> None:
         """Flip every path under a task's own worktree between locked and normal.
 
         This is the actual enforcement for a `read_only` task: `read_only` is
@@ -1273,6 +1272,21 @@ class LifecycleMixin:
         """
         if not workspace.is_dir():
             return
+        # The task's output directory is the one place a read-only worker may
+        # write, and every lock keeps it so: a lock that forgot it, on a later
+        # launch or round, left the next worker no writable place to report.
+        # Made before the sweep, which strips the workspace root's write bit
+        # again on its way out; a root an earlier lock left `dr-x` gets it
+        # back first or the mkdir fails. A symlink is never chmodded, since
+        # that would reach whatever it points at outside the worktree.
+        # Unlocking still reaches into it, so removal can always unlink it.
+        output = workspace / cls.READ_ONLY_OUTPUT_DIR
+        if not writable and not output.is_symlink():
+            with contextlib.suppress(OSError):
+                if not output.exists():
+                    os.chmod(workspace, stat.S_IMODE(workspace.stat().st_mode) | 0o300)
+                output.mkdir(exist_ok=True)
+                os.chmod(output, 0o700)
 
         def _locked(mode: int) -> int:
             # Strip every write bit (owner/group/other); leave read, exec,
@@ -1294,10 +1308,8 @@ class LifecycleMixin:
         # and the mode is set on the way back up so descending is never
         # blocked by a parent this pass already locked.
         for dirpath, dirnames, filenames in os.walk(workspace, topdown=False):
-            # The task's own output directory is the one place a read-only
-            # worker may write, so the lock must not reach into it.
-            if exclude is not None and (
-                Path(dirpath) == exclude or exclude in Path(dirpath).parents
+            if not writable and (
+                Path(dirpath) == output or output in Path(dirpath).parents
             ):
                 continue
             for name in filenames:
@@ -1309,16 +1321,3 @@ class LifecycleMixin:
             with contextlib.suppress(OSError):
                 current = stat.S_IMODE(os.stat(dirpath).st_mode)
                 os.chmod(dirpath, _unlocked_dir(current) if writable else _locked(current))
-    def _lock_down_read_only_workspace(self, task_id: str) -> None:
-        data = self.store.load()
-        task = self._task(data, task_id)
-        workspace = canonical(task["workspace"])
-        # Made BEFORE the lock, because the lock strips the workspace root's
-        # write bit and mkdir inside it would then fail -- silently, since the
-        # failure is an OSError like any other. Excluded from the sweep so it
-        # keeps the write bits everything else is losing.
-        output = workspace / self.READ_ONLY_OUTPUT_DIR
-        with contextlib.suppress(OSError):
-            output.mkdir(exist_ok=True)
-            os.chmod(output, 0o700)
-        self._set_workspace_writable(workspace, writable=False, exclude=output)

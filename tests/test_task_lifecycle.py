@@ -1522,6 +1522,80 @@ class TaskLifecycleTests(HelmTestCase):
         report.write_text("what the round found\n", encoding="utf-8")
         self.assertEqual(report.read_text(encoding="utf-8"), "what the round found\n")
 
+    def test_every_read_only_round_can_write_its_deliverable(self) -> None:
+        """A lead's second review round on one task got an unwritable output dir.
+
+        Each launch re-applied the read-only lock to the whole worktree, the
+        output directory included, so the next worker found it `dr-x` and
+        filed its report outside the workspace.
+        """
+        root = self.repo("readonlyrounds")
+        project = self.coordinator.register_project(
+            "ReadOnlyRounds", str(root), project_id="readonlyrounds"
+        )
+        task = self.coordinator.create_task(
+            project["id"], "review it, change nothing", read_only=True
+        )
+        first = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", ""], wait=False
+        )
+        workspace = Path(self.coordinator.inspect_task(task["id"])["task"]["workspace"])
+        output = workspace / Coordinator.READ_ONLY_OUTPUT_DIR
+        (output / "review-round1.md").write_text("round one\n", encoding="utf-8")
+        self.coordinator.record_worker_message(
+            first["id"], "result", "VERDICT: CHANGES REQUESTED", requested_status="completed"
+        )
+
+        self.coordinator.continue_task(task["id"], "re-review the fixes", read_only=True)
+        self.coordinator.launch_worker(task["id"], [sys.executable, "-c", ""], wait=False)
+
+        (output / "review-round2.md").write_text("round two\n", encoding="utf-8")
+        self.assertEqual(
+            (output / "review-round1.md").read_text(encoding="utf-8"), "round one\n"
+        )
+        tracked = next(p for p in workspace.iterdir() if p.is_file() and p.name != ".git")
+        with self.assertRaises(PermissionError):
+            tracked.write_text("the worktree itself stays locked\n", encoding="utf-8")
+
+    def test_a_read_only_round_after_an_authoring_round_has_an_output_dir(self) -> None:
+        root = self.repo("authorthenreview")
+        project = self.coordinator.register_project(
+            "AuthorThenReview", str(root), project_id="authorthenreview"
+        )
+        task = self.coordinator.create_task(project["id"], "write it")
+        worker = self.coordinator.launch_worker(
+            task["id"], [sys.executable, "-c", ""], wait=False
+        )
+        self.coordinator.record_worker_message(
+            worker["id"], "result", "done", requested_status="completed"
+        )
+
+        self.coordinator.continue_task(task["id"], "evidence only, read it", read_only=True)
+
+        workspace = Path(self.coordinator.inspect_task(task["id"])["task"]["workspace"])
+        output = workspace / Coordinator.READ_ONLY_OUTPUT_DIR
+        (output / "findings.md").write_text("what the round found\n", encoding="utf-8")
+
+    def test_a_worktree_locked_without_an_output_dir_gets_one_on_the_next_launch(self) -> None:
+        """Older Helm locked the root of a read-only round with no `.helm-out` in it."""
+        root = self.repo("lockednooutput")
+        project = self.coordinator.register_project(
+            "LockedNoOutput", str(root), project_id="lockednooutput"
+        )
+        task = self.coordinator.create_task(project["id"], "review it", read_only=True)
+        self.coordinator.allocate_task(task["id"])
+        workspace = Path(self.coordinator.inspect_task(task["id"])["task"]["workspace"])
+        output = workspace / Coordinator.READ_ONLY_OUTPUT_DIR
+        os.chmod(workspace, 0o755)
+        output.rmdir()
+        os.chmod(workspace, 0o555)
+
+        self.coordinator.launch_worker(task["id"], [sys.executable, "-c", ""], wait=False)
+
+        (output / "findings.md").write_text("what the round found\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            (workspace / "planted.txt").write_text("root stays locked\n", encoding="utf-8")
+
 
 class AWorktreeOnAnotherBranchSaysHowToGetBackTests(HelmTestCase):
     """A refusal with no way forward is a bricked task.
