@@ -19,9 +19,10 @@ You need Python 3.10 or newer, git, and at least one agent CLI on your
 [Codex CLI](https://github.com/openai/codex), [Cursor CLI](https://cursor.com),
 [pi](https://pi.dev), [opencode](https://opencode.ai), omp, Devin CLI and
 Antigravity CLI (`agy`). Optional:
-the [GitHub CLI](https://cli.github.com) for pull-request delivery, and the
-Herdr terminal for one pane per agent (without it, agents run as plain
-processes; see [docs/herdr.md](docs/herdr.md)).
+the [GitHub CLI](https://cli.github.com) for pull-request delivery, and a
+workbench host to show one pane per agent: the Herdr terminal or the Orca
+app. Helm detects the one it runs inside. Without one, agents run as plain
+processes ([docs/workbench-hosts.md](docs/workbench-hosts.md)).
 
 ```sh
 git clone https://github.com/ShenghaiWang/helm.git && cd helm
@@ -79,7 +80,12 @@ One request travels like this:
    and `approval-needed` messages; questions are answered into its inbox; a
    protected action pauses the task until the root releases it.
 6. **Review.** An independent reviewer on a different model reads the change;
-   rounds go back to the same author session until both agree.
+   rounds go back to the same author session until both agree. Helm refuses
+   a reviewer that would run on the author's model, `review.model` names the
+   model reviewers use, and a read-only task's report is reviewed the same
+   way as a code change. Text the commander types into a worker's pane is
+   recorded as unverified feedback; only `helm feedback accept` at the root
+   marks it as theirs, and even then it approves nothing.
 7. **Decide delivery.** When no driver is left, Helm records a delivery
    decision for the commander: local merge, pull request, another round, or
    cleanup — and then a cleanup decision, because delivery is not
@@ -192,7 +198,8 @@ transcripts, review rounds and catches, human interventions by kind — on the
 record, per task.
 
 **Any agent CLI, none required.** Built-in launch definitions for eight
-runtimes, and a plain process fallback when the Herdr terminal is not there.
+runtimes, shown in Herdr or Orca when Helm runs inside one, and a plain
+process fallback when neither is there.
 Local-first: the repository itself plus an optional command, no service.
 
 ## Start here: repository-native agent workflow
@@ -302,8 +309,8 @@ Code), `codex` (Codex CLI), `pi`, `opencode`, `cursor` (whose executable is
 (Antigravity CLI, whose executable is `agy`) in
 [`helm/runtimes.py`](helm/runtimes.py);
 a runtime is available when its executable is on `PATH`, and a name alone
-never makes one available. A worker runs in its interactive form inside a
-Herdr pane and in its print form on the process fallback.
+never makes one available. A worker runs in its interactive form inside a Herdr pane
+or an Orca terminal, and in its print form on the process fallback.
 
 ```sh
 helm run api "Fix the failing import" --agent pi
@@ -337,6 +344,8 @@ helm prefs set agent.default claude
 helm prefs set agent.exclude codex omp
 helm prefs set effort.default medium
 helm prefs set execution.turns on        # workers run as resumed non-interactive turns; nothing is typed into a pane
+helm prefs set review.model some-model   # what reviewers run; never the author's model
+helm prefs set orca.register_projects all # all (default), none, or project ids: which projects get their own Orca entry
 ```
 
 Every key is enumerated and every value validated, so the file cannot hold a
@@ -440,7 +449,9 @@ also runs under an empty home and a bare `PATH`.
 | [docs/knowledge.md](docs/knowledge.md) | bounded domain context, domain chains, learning proposals, skills, when a change needs a spec |
 | [docs/skills.md](docs/skills.md) | the skills contract in full, including non-goals |
 | [docs/runtimes.md](docs/runtimes.md) | runtime, model and effort selection, family restrictions, `preferences.json` |
+| [docs/workbench-hosts.md](docs/workbench-hosts.md) | the host protocol: how Helm places, wakes and mirrors workers, and why a host never carries authority |
 | [docs/herdr.md](docs/herdr.md) | Herdr spaces, labels, when a space closes |
+| [docs/orca.md](docs/orca.md) | Orca: project and task worktree entries, one tab per worker, what Helm never touches |
 | [docs/agent-adapters.md](docs/agent-adapters.md) | adapter conventions for a new provider |
 | [docs/evaluation.md](docs/evaluation.md) | `helm eval`: replaying closed tickets on three arms, closed-book |
 | [docs/doctor.md](docs/doctor.md) | every `helm doctor` check and its JSON |
@@ -449,8 +460,8 @@ also runs under an empty home and a bare `PATH`.
 The safety invariants live in code: [`helm/policy.py`](helm/policy.py) for
 the safety rules every agent inherits; [`helm/core.py`](helm/core.py) for
 isolation, root and state validation, the process fallback, context
-boundaries and approval immutability; [`helm/herdr.py`](helm/herdr.py) for
-Herdr ownership.
+boundaries and approval immutability; [`helm/herdr.py`](helm/herdr.py) and
+[`helm/orca.py`](helm/orca.py) for workbench ownership.
 
 ## Command index
 
