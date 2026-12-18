@@ -447,8 +447,8 @@ class OrcaClient:
     def _listed(self, repo_id: str) -> dict[str, str]:
         """Each workspace Orca lists for an entry, by real path, as a selector.
 
-        Listing is also what makes Orca notice a Git worktree added since it
-        last looked: a terminal placed before the listing is refused.
+        Orca answers from its last look at Git, and a terminal placed in a
+        worktree it has not listed yet is refused.
         """
         listed = (self._call(["worktree", "list", "--repo", f"id:{repo_id}"]).get("result") or {})
         return {
@@ -456,6 +456,20 @@ class OrcaClient:
             for w in listed.get("worktrees") or []
             if w.get("path") and w.get("id")
         }
+
+    def _look_again(self, repo_id: str) -> bool:
+        """Make Orca re-read Git for an entry Helm owns that shows outside worktrees.
+
+        Orca does so on its own only about every 30 seconds. Setting `show`
+        again on an entry that already shows makes it look now; an entry
+        someone set to hide is left as it is.
+        """
+        with contextlib.suppress(HerdrUnavailable):
+            repo = (self._call(["repo", "show", "--repo", f"id:{repo_id}"]).get("result") or {}).get("repo") or {}
+            if repo.get("externalWorktreeVisibility") == "show":
+                self._call(["repo", "set", "--repo", f"id:{repo_id}", *SHOW_WORKTREES])
+                return True
+        return False
 
     def _placement_for(self, home: str | None, cwd: str | None, fallback: str) -> str:
         """Where a terminal working in `cwd` goes: its task's own worktree entry.
@@ -470,10 +484,11 @@ class OrcaClient:
             return fallback
         own = record.get("worktree") or fallback
         path = os.path.realpath(cwd)
-        # Orca can answer from an earlier look for a few seconds after a
-        # worktree appears, so a linked worktree it should list is waited for.
+        # Orca can answer from an earlier look for a while after a worktree
+        # appears, so a linked worktree it should list is waited for.
         expected = record.get("shows_worktrees") and os.path.isfile(os.path.join(path, ".git"))
         deadline = time.monotonic() + (self.LIST_WAIT_SECONDS if expected else 0)
+        looked = not (expected and record.get("owned"))
         while True:
             try:
                 listed = self._listed(str(record["repo_id"]))
@@ -481,6 +496,10 @@ class OrcaClient:
                 return own
             if path in listed:
                 return listed[path]
+            if not looked:
+                looked = True
+                if self._look_again(str(record["repo_id"])):
+                    continue
             if time.monotonic() >= deadline:
                 if expected:
                     # Orca is not listing this entry's worktrees after all;
