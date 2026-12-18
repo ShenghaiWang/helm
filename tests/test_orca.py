@@ -110,6 +110,8 @@ FAKE_ORCA = textwrap.dedent(
     repos = state.setdefault("repos", {{}})
     if cmd == ("repo", "list"):
         reply({{"repos": list(repos.values())}})
+    if cmd == ("repo", "show"):
+        reply({{"repo": repos[opt("--repo")[3:]]}})
     if cmd == ("repo", "add"):
         path = opt("--path")
         for r in repos.values():
