@@ -74,6 +74,11 @@ FAKE_ORCA = textwrap.dedent(
         if t is None:
             fail("terminal_handle_stale")
         return t
+    def git_worktrees(path):
+        import subprocess
+        porcelain = subprocess.run(["git", "-C", path, "worktree", "list", "--porcelain"],
+                                   capture_output=True, text=True).stdout
+        return [line[9:] for line in porcelain.splitlines() if line.startswith("worktree ")]
     cmd = tuple(args[:2])
     if args[:1] == ["status"]:
         reply({{"runtime": {{"reachable": os.environ.get("FAKE_ORCA_DOWN") != "1", "appVersion": "9.9"}}}})
@@ -113,6 +118,7 @@ FAKE_ORCA = textwrap.dedent(
         rid = "repo_%d" % (len(repos) + 1)
         repos[rid] = {{"id": rid, "path": path, "kind": opt("--kind"), "hiddenAt": None,
                        "externalWorktreeVisibility": "hide"}}
+        repos[rid]["cached"] = [path]
         reply({{"repo": repos[rid]}})
     if cmd in (("repo", "hide"), ("repo", "unhide")):
         r = repos[opt("--repo")[3:]]
@@ -120,6 +126,10 @@ FAKE_ORCA = textwrap.dedent(
         reply({{"repo": r}})
     if cmd == ("repo", "set"):
         r = repos[opt("--repo")[3:]]
+        # As Orca 1.4.312: setting `show` again on an entry that already
+        # shows makes it look at Git now; turning it on waits for its timer.
+        if r.get("externalWorktreeVisibility") == "show":
+            r["cached"] = git_worktrees(r["path"])
         r["externalWorktreeVisibility"] = opt("--external-worktree-visibility")
         reply({{"repo": r}})
     if cmd == ("worktree", "list"):
@@ -131,10 +141,10 @@ FAKE_ORCA = textwrap.dedent(
         stale = int(os.environ.get("FAKE_ORCA_STALE_LISTS") or 0)
         state["lists"] = state.get("lists", 0) + 1
         if r["kind"] == "git" and r.get("externalWorktreeVisibility") == "show" and state["lists"] > stale:
-            import subprocess
-            porcelain = subprocess.run(["git", "-C", r["path"], "worktree", "list", "--porcelain"],
-                                       capture_output=True, text=True).stdout
-            paths = [line[9:] for line in porcelain.splitlines() if line.startswith("worktree ")]
+            paths = git_worktrees(r["path"])
+            if os.environ.get("FAKE_ORCA_CACHED_LISTS") == "1":
+                # As Orca 1.4.312: listing answers from its last look, never prompts one.
+                paths = r.get("cached") or [r["path"]]
         reply({{"worktrees": [{{"id": r["id"] + "::" + p, "path": p}} for p in paths]}})
     if cmd == ("worktree", "set"):
         cards = state.setdefault("cards", {{}})
@@ -795,6 +805,19 @@ class OrcaProjectEntryTests(FakeOrcaMixin, HelmTestCase):
         with mock.patch.dict(os.environ, {"FAKE_ORCA_STALE_LISTS": "3"}):
             worker, layout = self.launch(self.adapter(), project["id"], "listed late")
         self.assertEqual(self.placed(layout["pane_id"]), f"id:repo_1::{os.path.realpath(worker['workspace'])}")
+
+    def test_a_task_worktree_orca_lists_only_after_a_fresh_look_is_placed_in_its_entry(self) -> None:
+        root = self.repo("cached")
+        project = self.coordinator.register_project("Cached", str(root), project_id="cached")
+        adapter = self.adapter()
+        adapter.client.LIST_WAIT_SECONDS = 1.0
+        with mock.patch.dict(os.environ, {"FAKE_ORCA_CACHED_LISTS": "1"}):
+            worker, layout = self.launch(adapter, project["id"], "cached listing")
+            other, other_layout = self.launch(adapter, project["id"], "second task")
+        self.assertEqual(self.placed(layout["pane_id"]), f"id:repo_1::{os.path.realpath(worker['workspace'])}")
+        self.assertEqual(
+            self.placed(other_layout["pane_id"]), f"id:repo_1::{os.path.realpath(other['workspace'])}"
+        )
 
     def test_an_entry_the_commander_re_added_at_the_same_path_is_theirs(self) -> None:
         root = self.repo("readded")
