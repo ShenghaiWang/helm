@@ -273,7 +273,7 @@ def fake_agent(argv: list[str]) -> int:
         push("result", "report written")
     elif mode == "review":
         push("result", argv[1])
-    elif mode == "report":
+    elif mode == "report-to":
         task = next(json.loads(s["content"]) for s in context["context_sections"] if s.get("kind") == "task")
         try:
             (Path(task["output_dir"]) / argv[1]).write_text(
@@ -597,7 +597,7 @@ def flow_read_only_rounds(f: Flow) -> None:
             f.must("task", "continue", task, "--read-only", "--brief", f"re-review, round {round_}",
                    what=f"round {round_} opened read-only on the same task")
         f.must("worker", "launch", task, "--no-herdr",
-               "--command", fake_agent_command(f.sb.root, "report", name), what=f"round {round_} worker launch")
+               "--command", fake_agent_command(f.sb.root, "report-to", name), what=f"round {round_} worker launch")
         workspace = Path(f.sb.task(task)["workspace"])
         output = workspace / ".helm-out"
         results = [m.get("text", "") for m in f.sb.state().get("messages", [])
