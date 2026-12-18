@@ -379,6 +379,28 @@ risk, and the commander's own approve and merge decisions are the backstop.
 one review for the life of the task: every new tip needs its own review before
 it can be approved.
 
+A read-only task commits nothing, so `helm review <task>` reviews its outputs
+instead: every artifact it reported, plus every file under its worktree's
+`.helm-out/`. The round is pinned to a sha256 fingerprint of those paths and
+their bytes, the way a code review is pinned to a commit. A file rewritten
+after the reviewer read it is a new round, and a read-only task with no
+outputs is refused. Use this to have a report or an investigation checked.
+Don't start a "verifier" task of your own, because one started that way gets
+none of the independence below. Reviewing a read-only task does not make it
+deliverable. It still cannot be approved, merged or published.
+
+Every review refuses a reviewer that would run on the model its author ran
+on, whatever runtime drives it, because an independent review means a
+different model and not merely a different process. That covers a model passed
+with `--reviewer-model` and one the reviewer would inherit from the project's
+pin or a root default. It also covers a model the reviewer's own launch
+command selects. A model neither side names, such as a runtime's own default,
+cannot be compared and is not guessed. The commander's `review.model`
+preference is the standing reviewer model (see
+[runtimes.md](runtimes.md#root-local-operator-preferences)). It keeps a
+lead's plain `helm review` from inheriting the author's model, and the
+refusal names the flag or preference that resolves it.
+
 Only the root lowers a shape. Any caller may raise one, but a lead or worker
 that runs `helm task shape` to a smaller shape is refused, so an agent cannot
 re-shape standard work to `small` to waive its own checks; a waiver exists

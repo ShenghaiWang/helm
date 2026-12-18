@@ -208,6 +208,7 @@ helm prefs set agent.exclude codex omp
 helm prefs set model.runtimes.claude claude
 helm prefs set model.free prefer         # cost evidence rides into the worker's context
 helm prefs set effort.default medium
+helm prefs set review.model some-other-model-5   # what reviewers run, never the author's model
 helm prefs set evidence.standard require   # approve standard tasks only on a recorded, counted suite run
 helm prefs set model.prices.some-model-5 in=1,out=5,cache_read=0.1,cache_write=1.25   # USD per million tokens
 helm prefs set model.prices.* in=1,out=5,cache_read=0.1,cache_write=1.25              # the flat rate for every other model
@@ -235,6 +236,15 @@ nowhere else. Restrictions are the exception to the ladder: exclusions from
 the preference file and from any legacy `state.config` entry are **unioned**,
 since merging restrictions is the only combination that cannot accidentally
 widen one.
+
+**A reviewer's model has one more rung.** `--reviewer-model`, then
+`review.model`, then the ladder above. The project pin and `model.default`
+say what authors run. A reviewer that inherits them runs the author's model,
+and every review refuses that. Set `review.model` so a plain `helm review`
+picks a reviewer model without a flag (`runtime` leaves it to the reviewer
+runtime's default). Independence still wins over the preference. If
+`review.model` is the model an author ran on, that review is refused, and the
+refusal names the flag or preference that resolves it.
 
 **Writes are the commander's.** `prefs set`, `unset` and `migrate` are
 root-only, alongside `approval grant` and for the same reason: an agent that

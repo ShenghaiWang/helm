@@ -2793,14 +2793,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     review = commands.add_parser(
-        "review", help="run an independent reviewer against a task until both agents agree"
+        "review", help="run an independent reviewer, on a model other than the author's, "
+        "against a task's commits (or a read-only task's outputs) until both agents agree"
     )
     review.add_argument("task_id")
     review.add_argument("--reviewer-agent", help="force a reviewer runtime")
     review.add_argument("--reviewer-model",
-        help="review on a different model of the same runtime. Pass 'runtime' to "
-             "leave the choice to the reviewer runtime's own default -- a root "
-             "model.default otherwise intercepts an unset reviewer model")
+        help="the reviewer's model, above the root's review.model preference. Pass "
+             "'runtime' to leave the choice to the reviewer runtime's own default -- "
+             "with neither, a project pin or root model.default intercepts it, and a "
+             "model equal to the author's is refused")
     review.add_argument("--reviewer-effort", choices=EFFORT_LEVELS,
         help="reasoning effort for the reviewer; unset leaves the runtime's own default")
     review.add_argument("--skill-set",

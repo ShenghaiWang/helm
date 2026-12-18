@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import re
 import os
@@ -23,7 +24,8 @@ from typing import Any, Callable, Sequence
 from .hosts import WorkbenchHost
 from .naming import task_name, ticket_of
 from .paths import remove_tree, turns_runner_lock_held
-from .values import SAFE_TEXT_LIMIT, shape_check, shape_policy, spill_text
+from . import runtimes
+from .values import RUNTIME_DEFAULT_MODEL, SAFE_TEXT_LIMIT, shape_check, shape_policy, spill_text
 from .core import (
     Coordinator,
     HelmError,
@@ -32,6 +34,7 @@ from .core import (
     _git,
     _safe_text,
     canonical,
+    inside,
     new_id,
     now,
     project_glyph,
@@ -2143,6 +2146,35 @@ class HerdrAdapter:
         # review measures against the same tree -- and so an empty target is
         # refused before an agent is spent on it rather than after.
         review_base = self._review_target(project, task)
+        outputs_review = review_base is None
+        # A reviewer's model, most-specific-first: the flag, then this root's
+        # standing `review.model`, then whatever an author's task would get.
+        # Passed on as the reviewer task's own model, so it outranks the
+        # project pin and `model.default` at launch -- for reviewers only.
+        named_model = reviewer_model
+        if reviewer_model is None:
+            reviewer_model = self.coordinator.preferences().review_model
+        inherited, inherited_reason = self.coordinator._resolve_model(
+            project, {"model": reviewer_model}
+        )
+        other = "<another-model>"
+        if named_model:
+            fix = f"pass --reviewer-model {other}"
+        elif reviewer_model:
+            fix = (
+                f"pass --reviewer-model {other} for this review, or have the commander "
+                f"run `helm prefs set review.model {other}`, since this root's review.model "
+                "is the author's model"
+            )
+        else:
+            fix = (
+                f"have the commander run `helm prefs set review.model {other}` so "
+                f"reviewers stop inheriting what authors run ({inherited_reason}), or "
+                f"pass --reviewer-model {other} for this review"
+            )
+        self.coordinator.refuse_same_model_review(
+            self._worker_model(author, task), inherited, fix
+        )
         # How the reviewer works: `--skill-set`, else the root's
         # `review.skill_set`. Refused here, before any reviewer is spent.
         review_method = self.coordinator.review_skill_set(skill_set)
@@ -2165,8 +2197,12 @@ class HerdrAdapter:
                 "it first. A project with a task lead already runs this loop -- driving it "
                 "from the coordinator as well starts a second one."
             )
-        choice = self.coordinator.pick_reviewer_agent(
-            author.get("agent_id"), explicit=reviewer_agent, model=reviewer_model
+        author_model = self._worker_model(author, task)
+        choice = self._independent_reviewer(
+            author_model,
+            self.coordinator.pick_reviewer_agent(
+                author.get("agent_id"), explicit=reviewer_agent, model=reviewer_model
+            ),
         )
         history: list[dict[str, Any]] = []
         reviewer_worker: dict[str, Any] | None = None
@@ -2233,23 +2269,32 @@ class HerdrAdapter:
                     # attached to it -- never to whatever the branch points at
                     # when the verdict lands, which is a commit the author may
                     # have added after the reviewer stopped reading.
-                    review_tip = self._review_round_tip(task, review_base)
-                    # Below the pin, so the freshness verdict compares the author's
-                    # evidence with the very commit this round reviews -- not with
-                    # whatever the checkout happens to point at.
-                    full_suite_evidence = self._full_suite_evidence(
-                        review_data, task_id, review_tip
-                    )
-                    diff_handoff, _diff_path = self._precomputed_diff(
-                        task, review_base, review_tip
-                    )
-                    shape_handoff = self._shape_handoff(task, review_base, review_tip)
                     # Issued here so this round's own brief can name it; the
                     # reviewer task records it as round one's episode.
                     review_episode = self.coordinator.new_review_episode()
-                    instructions = self._review_instructions(
-                        task, review_base, review_tip, review_episode
-                    )
+                    if outputs_review:
+                        # No commit, no diff, no shape: the bytes of the
+                        # outputs are the subject, pinned the same way.
+                        review_tip, review_files = self._pin_outputs_round(task)
+                        full_suite_evidence = diff_handoff = shape_handoff = ""
+                        instructions = self._outputs_review_instructions(
+                            task, review_tip, review_files, review_episode
+                        )
+                    else:
+                        review_tip = self._review_round_tip(task, review_base)
+                        # Below the pin, so the freshness verdict compares the author's
+                        # evidence with the very commit this round reviews -- not with
+                        # whatever the checkout happens to point at.
+                        full_suite_evidence = self._full_suite_evidence(
+                            review_data, task_id, review_tip
+                        )
+                        diff_handoff, _diff_path = self._precomputed_diff(
+                            task, review_base, review_tip
+                        )
+                        shape_handoff = self._shape_handoff(task, review_base, review_tip)
+                        instructions = self._review_instructions(
+                            task, review_base, review_tip, review_episode
+                        )
                     # The contract gets whatever the instructions and the diff
                     # pointer leave: whole when it fits, otherwise an excerpt and
                     # the path of a file holding all of it. It is never allowed to
@@ -2338,7 +2383,12 @@ class HerdrAdapter:
                         reviewer_profile.get("runtime") or reviewer_profile["id"],
                         review=True,
                     )
-                    if method_applied["applied"]:
+                    if outputs_review:
+                        with self.coordinator.store.locked() as subject_state:
+                            reviewer_record = subject_state["tasks"][review_task["id"]]
+                            reviewer_record["review_subject"] = "outputs"
+                            reviewer_record["review_outputs"] = review_files
+                    elif method_applied["applied"]:
                         scratch_made = True
                         scratch, scratch_note = self._review_scratch(task, review_tip)
                         with self.coordinator.store.locked() as scratch_state:
@@ -2369,11 +2419,18 @@ class HerdrAdapter:
                     )
                     self.answer_worker(
                         reviewer_worker["id"],
-                        f"The author has pushed changes for round {round_number}. Re-read the "
-                        f"diff on {task['branch']} at commit {review_tip} (the diff file you "
-                        f"were given has been rewritten for it{emptiness}) and reply again "
-                        "with APPROVED or CHANGES-REQUESTED as the first word of a result "
-                        "message."
+                        (
+                            f"The author has revised its outputs for round {round_number}. "
+                            f"Re-read them at outputs fingerprint {review_tip}{emptiness} and "
+                            "reply again with APPROVED or CHANGES-REQUESTED as the first word "
+                            "of a result message."
+                            if outputs_review else
+                            f"The author has pushed changes for round {round_number}. Re-read the "
+                            f"diff on {task['branch']} at commit {review_tip} (the diff file you "
+                            f"were given has been rewritten for it{emptiness}) and reply again "
+                            "with APPROVED or CHANGES-REQUESTED as the first word of a result "
+                            "message."
+                        )
                         + (
                             f" Your scratch copy at {scratch} was rebuilt from empty at that "
                             "commit: nothing you left there last round is in it."
@@ -2480,14 +2537,17 @@ class HerdrAdapter:
                         with contextlib.suppress(HelmError, OSError):
                             self.coordinator.stop_worker(reviewer_worker["id"])
                         with contextlib.suppress(HelmError):
-                            choice = self.coordinator.pick_reviewer_agent(
-                                author.get("agent_id"),
-                                explicit=reviewer_agent,
-                                model=reviewer_model,
-                                exclude=(
-                                    None
-                                    if reviewer_agent
-                                    else ([previous] if previous else None)
+                            choice = self._independent_reviewer(
+                                author_model,
+                                self.coordinator.pick_reviewer_agent(
+                                    author.get("agent_id"),
+                                    explicit=reviewer_agent,
+                                    model=reviewer_model,
+                                    exclude=(
+                                        None
+                                        if reviewer_agent
+                                        else ([previous] if previous else None)
+                                    ),
                                 ),
                             )
                         reviewer_worker = None
@@ -2511,8 +2571,15 @@ class HerdrAdapter:
                 author_seen = self._seen_messages()
                 self.answer_worker(
                     author["id"],
-                    "Review findings from an independent reviewer. Address them on your task "
-                    f"branch and commit, then report a result. Findings: {text}",
+                    (
+                        "Review findings from an independent reviewer. Revise your outputs "
+                        f"where you wrote them (under {self.coordinator.READ_ONLY_OUTPUT_DIR}/ "
+                        "or the paths you reported), commit nothing, then report a result. "
+                        f"Findings: {text}"
+                        if outputs_review else
+                        "Review findings from an independent reviewer. Address them on your task "
+                        f"branch and commit, then report a result. Findings: {text}"
+                    ),
                 )
                 with contextlib.suppress(HelmError, OSError):
                     self.coordinator.record_task_progress_summary(
@@ -3625,7 +3692,7 @@ class HerdrAdapter:
         return tip
 
     def _prepare_kept_review_round(
-        self, task: dict[str, Any], review_base: str, reviewer_task_id: str
+        self, task: dict[str, Any], review_base: str | None, reviewer_task_id: str
     ) -> tuple[str, str, str] | None:
         """Pin, diff and open the next round for a kept reviewer, or None.
 
@@ -3633,8 +3700,20 @@ class HerdrAdapter:
         round is opened on the record only once its diff file holds exactly
         the pinned commit. Returns the commit, a note for the message when its
         diff is empty, and the episode the round was issued; None when the
-        round cannot be handed to this reviewer, with nothing moved.
+        round cannot be handed to this reviewer, with nothing moved. With no
+        base the outputs are the subject: re-pinned, and the list of files
+        the reviewer reads is updated with the round.
         """
+        if review_base is None:
+            try:
+                fingerprint, files = self._pin_outputs_round(task)
+                opened = self.coordinator._open_review_round(reviewer_task_id, fingerprint)
+            except HelmError:
+                return None
+            with self.coordinator.store.locked() as state:
+                state["tasks"][reviewer_task_id]["review_outputs"] = files
+            listing = "; ".join(json.dumps(entry["path"]) for entry in files[:self._OUTPUTS_LISTED])
+            return fingerprint, f" (files: {listing})", str(opened.get("episode") or "")
         try:
             review_tip = self._review_round_tip(task, review_base)
         except HelmError:
@@ -4145,8 +4224,8 @@ class HerdrAdapter:
             f"yourself.\n{elsewhere}{staleness}"
         )
 
-    def _review_target(self, project: dict[str, Any], task: dict[str, Any]) -> str:
-        """The commit a review diffs against, having checked there is a diff.
+    def _review_target(self, project: dict[str, Any], task: dict[str, Any]) -> str | None:
+        """The commit a review diffs against, or None to review the task's outputs.
 
         Which commit is `resolve_review_base`'s call.
 
@@ -4155,20 +4234,185 @@ class HerdrAdapter:
         reads the leading word as APPROVED, and the result is a confident
         green over work nobody read -- which is more dangerous than having no
         review at all.
+
+        A read-only task is the exception: it never commits, and its product
+        is the files it reported or wrote under `.helm-out/`. Refusing it sent
+        coordinators off to start a "verifier" of their own, on whatever model
+        came to hand -- the author's own, in practice -- outside the
+        independence this loop enforces. So its outputs are the target, and an
+        empty set of them is refused for the same reason an empty branch is.
         """
         root = canonical(project["root"])
         base = resolve_review_base(root, task)
         commits = _git(
             root, "rev-list", "--count", f"{base}..{task['branch']}", check=False
         ).strip()
-        if commits in {"", "0"}:
+        if commits not in {"", "0"}:
+            return base
+        if task.get("read_only") and not task.get("was_state_changing"):
+            if not self._review_outputs(self.coordinator.store.load(), task):
+                raise HelmError(
+                    f"refusing to review read-only task {task['id']}: it reported no "
+                    f"artifact and wrote nothing under {self.coordinator.READ_ONLY_OUTPUT_DIR}/. "
+                    "A reviewer would correctly report nothing to review and Helm would "
+                    "read that as approval."
+                )
+            return None
+        raise HelmError(
+            f"refusing to review {task['branch']}: it holds no commits over "
+            f"{base}. A reviewer would correctly report nothing to review and "
+            "Helm would read that as approval. Point the review at the branch "
+            "the work is actually on."
+        )
+
+    def _review_outputs(self, data: dict[str, Any], task: dict[str, Any]) -> list[dict[str, str]]:
+        """What a read-only task produced: `[{path, sha256}]`, sorted by path.
+
+        The reported artifacts, resolved where `_record_artifact` accepted
+        them (the workspace, else the reporting worker's own directory), plus
+        every regular file under the workspace's `.helm-out/`, because a
+        worker that forgot to report a file still wrote it there. Links are
+        skipped and nothing outside those roots is read.
+        """
+        workspace = canonical(task["workspace"])
+        found: dict[str, Path] = {}
+
+        def admit(path: Path, home: Path) -> bool:
+            if path.is_symlink() or not path.is_file():
+                return False
+            resolved = canonical(path)
+            if not inside(resolved, canonical(home)):
+                return False
+            found[str(resolved)] = resolved
+            return True
+
+        for artifact in data.get("artifacts", []):
+            if artifact.get("task_id") != task["id"]:
+                continue
+            relative = str(artifact.get("path") or "")
+            if not relative:
+                continue
+            worker_dir = self.coordinator.store.directory / "workers" / str(artifact.get("worker_id") or "")
+            for home in (workspace, worker_dir):
+                with contextlib.suppress(OSError):
+                    if admit(home / relative, home):
+                        break
+        output_dir = workspace / self.coordinator.READ_ONLY_OUTPUT_DIR
+        if output_dir.is_dir() and not output_dir.is_symlink():
+            for path in sorted(output_dir.rglob("*")):
+                with contextlib.suppress(OSError):
+                    admit(path, output_dir)
+        if len(found) > self._OUTPUTS_LIMIT:
             raise HelmError(
-                f"refusing to review {task['branch']}: it holds no commits over "
-                f"{base}. A reviewer would correctly report nothing to review and "
-                "Helm would read that as approval. Point the review at the branch "
-                "the work is actually on."
+                f"refusing to review read-only task {task['id']}: it has {len(found)} output "
+                f"files, more than the {self._OUTPUTS_LIMIT} one review can pin. Have it "
+                "report the files that are its deliverable and clear the rest."
             )
-        return base
+        files = []
+        for key in sorted(found):
+            digest = hashlib.sha256()
+            try:
+                with found[key].open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        digest.update(chunk)
+            except OSError as exc:
+                # Dropped silently, it would leave the review approving a set
+                # that is not what the task produced.
+                raise HelmError(
+                    f"refusing to review read-only task {task['id']}: output {key} cannot "
+                    f"be read ({exc.strerror or exc})"
+                ) from exc
+            files.append({"path": key, "sha256": digest.hexdigest()})
+        return files
+
+    def _independent_reviewer(
+        self, author_model: str | None, choice: dict[str, Any]
+    ) -> dict[str, Any]:
+        """`choice`, once a model its own command selects is not the author's.
+
+        A configured profile can put `--model` in its argv, where no
+        `--reviewer-model`, pin or default ever sees it.
+        """
+        command = choice.get("command")
+        if not command:
+            with contextlib.suppress(HelmError):
+                command = self.coordinator._profile_for_agent_id(
+                    self.coordinator._load_agent_profiles(), choice["agent"], interactive=True
+                ).get("command")
+        self.coordinator.refuse_same_model_review(
+            author_model,
+            runtimes.model_in_command(command or []),
+            f"pass another --reviewer-agent, or change the --model in {choice['agent']}'s "
+            "own launch command, which selects it",
+        )
+        return choice
+
+    @staticmethod
+    def _worker_model(worker: dict[str, Any], task: dict[str, Any]) -> str | None:
+        """The model a worker ran on, where argv or its task record shows it."""
+        model = runtimes.model_in_command(worker.get("command") or []) or task.get("model")
+        return None if model == RUNTIME_DEFAULT_MODEL else model
+
+    @staticmethod
+    def _outputs_fingerprint(files: list[dict[str, str]]) -> str:
+        """One 64-hex id for exactly these bytes at exactly these paths.
+
+        It stands where a commit id stands for a commit review: the round is
+        pinned to it and the verdict recorded against it, so a file the author
+        rewrites after the reviewer read it is not covered. A read-only task is
+        refused at every approval and delivery path, so nothing ever reads it
+        as a commit.
+        """
+        digest = hashlib.sha256()
+        for entry in files:
+            digest.update(f"{entry['path']}\0{entry['sha256']}\n".encode())
+        return digest.hexdigest()
+
+    def _pin_outputs_round(self, task: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+        files = self._review_outputs(self.coordinator.store.load(), task)
+        if not files:
+            raise HelmError(
+                f"read-only task {task['id']} no longer has any outputs to review"
+            )
+        return self._outputs_fingerprint(files), files
+
+    #: Files named in a brief; the fingerprint still covers every one.
+    _OUTPUTS_LISTED = 40
+    #: Files one outputs review pins and records on its reviewer task.
+    _OUTPUTS_LIMIT = 500
+
+    @staticmethod
+    def _outputs_review_instructions(
+        task: dict[str, Any], fingerprint: str, files: list[dict[str, str]], episode: str = ""
+    ) -> str:
+        """What a reviewer of a read-only task's outputs is told. Mandatory."""
+        shown = files[:HerdrAdapter._OUTPUTS_LISTED]
+        listing = "\n".join(f"- {json.dumps(entry['path'])} sha256 {entry['sha256']}" for entry in shown)
+        if len(files) > len(shown):
+            listing += (
+                f"\n- and {len(files) - len(shown)} more files in the same places, "
+                "covered by the same fingerprint"
+            )
+        return (
+            f"You are reviewing the OUTPUTS of read-only task {task['id']}, not a "
+            "commit: it changed nothing in the repository, and what it produced is "
+            "the files below. Read each one, then check its claims against the "
+            f"repository at {task['workspace']} (the author's checkout, which you "
+            "may read but must not change) and against any source it cites. A claim "
+            "the evidence does not support, a cited file or line that does not say "
+            "what the output says it does, or a conclusion the brief asked for and "
+            "the output does not reach, is a finding.\n\n"
+            f"THE BRIEF THE AUTHOR WAS GIVEN: {json.dumps(_safe_text(task.get('brief') or '')[:2000])}\n\n"
+            f"FILES UNDER REVIEW (outputs fingerprint {fingerprint}):\n{listing}\n\n"
+            "Do not edit, move or delete any of them, and leave the checkout as you "
+            f"found it. Your verdict is recorded against fingerprint {fingerprint} "
+            "and no other: a file the author rewrites after you read it is not "
+            "covered by it. Finish with one result message whose FIRST WORD is "
+            "APPROVED or CHANGES-REQUESTED -- Helm reads that word to decide whether "
+            "the loop continues -- followed by your findings, each naming the file "
+            "and the claim."
+            + (HerdrAdapter._review_episode_line(episode) if episode else "")
+        )
 
     def close_project_space_if_finished(self, project_id: str) -> bool:
         """Close a project's space once its work is done and reported.

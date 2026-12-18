@@ -14,7 +14,7 @@ shell would see. Usage:
     python3.11 tools/verify/helm_verify.py flows               # list flow names
 
 Flows: doctor, small, reject, gates, rebase, skillsets, review-method,
-archive-during-review, pending, isolation, read-only-rounds. `orca` drives the running Orca
+archive-during-review, pending, isolation, read-only-rounds, readonly-review. `orca` drives the running Orca
 app (a project entry, a task worktree entry, cleanup) and runs only when
 named: `all orca` or `flow <dir> orca`.
 """
@@ -255,8 +255,8 @@ def fake_agent(argv: list[str]) -> int:
     context = json.loads(context_file.read_text(encoding="utf-8"))
     report = shlex.split(context["reporting"]["command"])
 
-    def push(kind: str, text: str) -> None:
-        subprocess.run([*report, "--type", kind, "--text", text], check=True)
+    def push(kind: str, text: str, *extra: str) -> None:
+        subprocess.run([*report, "--type", kind, "--text", text, *extra], check=True)
 
     if mode == "work":
         name = argv[1]
@@ -266,6 +266,11 @@ def fake_agent(argv: list[str]) -> int:
                         "commit", "-qm", f"add {name}"], check=True)
         push("status", f"committed {name}")
         push("result", f"added {name}")
+    elif mode == "report":
+        out = Path(".helm-out") / "report.md"
+        out.write_text(f"findings by {os.environ['HELM_WORKER_ID']}\n", encoding="utf-8")
+        push("artifact", "findings", "--path", str(out))
+        push("result", "report written")
     elif mode == "review":
         push("result", argv[1])
     elif mode == "report":
@@ -707,6 +712,59 @@ def flow_orca(f: Flow) -> None:
             if home.get("owned") and home.get("repo_id"):
                 orca("repo", "hide", "--repo", f"id:{home['repo_id']}")
 
+def flow_readonly_review(f: Flow) -> None:
+    task = f.create("find out how the greeting works", "--read-only")
+    f.must("worker", "launch", task, "--no-herdr", "--command",
+           fake_agent_command(f.sb.root, "report") + " --model claude-opus-5-5", what="fake read-only worker launch")
+    workspace = Path(f.sb.task(task)["workspace"])
+    f.check((workspace / ".helm-out" / "report.md").is_file(), "the read-only worker wrote .helm-out/report.md")
+    f.check(git(f.sb.project, "rev-list", "--count", f"main..{f.sb.task(task)['branch']}") == "0",
+            "the read-only task committed nothing")
+    f.refused("review", task, "--reviewer-agent", "fake-reviewer", "--reviewer-model", "anthropic/claude-opus-5-5",
+              says="the author ran on that model", what="a review on the author's own model is refused")
+    f.check(not [t for t in f.sb.state()["tasks"].values() if t.get("reviews") == task],
+            "the refused review started no reviewer task")
+    f.run("review", task, "--reviewer-agent", "fake-reviewer", "--timeout", "90", expect=0,
+          what="review of the read-only task's outputs exits 0", says="approved")
+    [reviewer] = [t for t in f.sb.state()["tasks"].values() if t.get("reviews") == task]
+    f.check(reviewer.get("review_subject") == "outputs", "the reviewer task records review_subject outputs",
+            str(reviewer.get("review_subject")))
+    f.check([Path(o["path"]).name for o in reviewer.get("review_outputs", [])] == ["report.md"],
+            "the reviewer task lists report.md as its subject", str(reviewer.get("review_outputs")))
+    f.check("OUTPUTS of read-only task" in reviewer["brief"] and "report.md" in reviewer["brief"],
+            "the reviewer brief names the outputs, not a commit")
+    f.check(len(reviewer.get("review_tip") or "") == 64, "the round is pinned to a 64-hex outputs fingerprint",
+            str(reviewer.get("review_tip")))
+    f.refused("task", "approve", task, says="read-only", what="a reviewed read-only task still cannot be approved")
+    f.must("prefs", "set", "model.default", "claude-opus-5-5", what="root model.default is the author's model")
+    try:
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer",
+                  says="`helm prefs set review.model <another-model>` so reviewers stop inheriting what authors run "
+                       "(root preferences set model claude-opus-5-5)",
+                  what="a reviewer inheriting model.default is refused, naming review.model as the fix")
+        f.must("prefs", "set", "review.model", "claude-opus-5-5", what="prefs set review.model")
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer",
+                  says="since this root's review.model is the author's model",
+                  what="review.model equal to the author's model is still refused")
+        f.must("prefs", "set", "review.model", "runtime", what="prefs set review.model runtime")
+        f.run("review", task, "--reviewer-agent", "fake-reviewer", "--timeout", "90", expect=0, says="approved",
+              what="with review.model set, a plain review runs without inheriting model.default")
+        f.refused("review", task, "--reviewer-agent", "fake-reviewer", "--reviewer-model", "claude-opus-5-5",
+                  says="To fix: pass --reviewer-model <another-model>.",
+                  what="an explicit --reviewer-model outranks review.model, and is refused when it is the author's")
+        keys = f.run("prefs", "keys", what="prefs keys exits 0")
+        f.check("review.model" in keys.stdout, "prefs keys lists review.model")
+        f.refused("prefs", "set", "review.model", "gpt-6", as_worker=f.sb.workers_of(task)[0]["id"],
+                  says="root", what="a worker cannot set review.model")
+    finally:
+        f.run("prefs", "unset", "review.model", what="prefs unset review.model")
+        f.run("prefs", "unset", "model.default", what="prefs unset model.default")
+    empty = f.create("look at nothing", "--read-only")
+    f.must("worker", "launch", empty, "--no-herdr", "--command", fake_agent_command(f.sb.root, "review", "nothing"),
+           what="fake read-only worker that writes nothing")
+    f.refused("review", empty, "--reviewer-agent", "fake-reviewer", "--timeout", "30",
+              says="reported no artifact", what="a read-only task with no outputs is refused")
+
 
 FLOWS = {
     "doctor": flow_doctor,
@@ -720,6 +778,7 @@ FLOWS = {
     "pending": flow_pending,
     "isolation": flow_isolation,
     "read-only-rounds": flow_read_only_rounds,
+    "readonly-review": flow_readonly_review,
 }
 #: Flows that drive a real host app; run only when named, never by `all`.
 HOST_FLOWS = {"orca": flow_orca}

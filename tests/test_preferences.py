@@ -195,6 +195,7 @@ class PreferenceSchemaTests(HelmTestCase):
                 "model.runtimes.<family>",
                 "model.prices.<model>",
                 "review.agent",
+                "review.model",
                 "cleanup.after_merge",
                 "execution.turns",
                 "evidence.standard",
@@ -707,6 +708,20 @@ class ReviewAgentPreferenceTests(HelmTestCase):
 
         with self.assertRaises(preferences.PreferencesError):
             preferences.apply(preferences.Preferences(), "review.agent", ["not a runtime"])
+
+    def test_review_model_round_trips_is_listed_and_refuses_an_invalid_id(self) -> None:
+        from helm import preferences
+
+        self.assertIn("review.model", preferences.SUPPORTED_KEYS)
+        current = preferences.apply(preferences.Preferences(), "review.model", ["some-model-5"])
+        reloaded = preferences._from_document(current.document(), None)
+        self.assertEqual(reloaded.review_model, "some-model-5")
+        self.assertIn(("review.model", "some-model-5"), list(current.entries()))
+        cleared = preferences.apply(current, "review.model", None)
+        self.assertIsNone(cleared.review_model)
+        self.assertNotIn("review", cleared.document())
+        with self.assertRaises(preferences.PreferencesError):
+            preferences.apply(preferences.Preferences(), "review.model", ["not a model; rm -rf"])
 
 
 class CleanupAfterMergeTests(PreferenceSchemaTests.__bases__[0]):
