@@ -3,257 +3,365 @@
 **Hand real work to autonomous agents while authority, knowledge, context
 and verification stay explicitly governed.**
 
-Helm is a local-first coordination protocol for running many software
-projects through agent CLIs at once, with one person deciding only what
-genuinely needs a person. It is the repository itself plus an optional
-`helm` command: no remote service, no autonomous merge, push or publish.
-Two things it does that a single agent in one repository cannot: a human
-confirms what a change is for and how it will be built *before* any
-state-changing work launches, and every task is briefed from shared domain
-knowledge that is composed per task and learns across projects.
+Helm lets one person run many software projects through agent CLIs at once.
+You say what you want in plain words. Helm gives each piece of work its own
+agent, its own git worktree and its own independent reviewer, and asks you
+only for the decisions that need a person: what a change is for, how it will
+be built, and whether it lands. It is this repository plus an optional `helm`
+command. It runs locally, needs no service, and never merges, pushes or
+publishes on its own.
 
 ## Quickstart
 
-You need Python 3.10 or newer, git, and at least one agent CLI on your
-`PATH`. Helm ships launch definitions for eight: [Claude Code](https://claude.com/claude-code),
-[Codex CLI](https://github.com/openai/codex), [Cursor CLI](https://cursor.com),
-[pi](https://pi.dev), [opencode](https://opencode.ai), omp, Devin CLI and
-Antigravity CLI (`agy`). Optional:
-the [GitHub CLI](https://cli.github.com) for pull-request delivery, and a
-workbench host to show one pane per agent: the Herdr terminal or the Orca
-app. Helm detects the one it runs inside. Without one, agents run as plain
-processes ([docs/workbench-hosts.md](docs/workbench-hosts.md)).
+You need:
 
-```sh
-git clone https://github.com/ShenghaiWang/helm.git && cd helm
-python3 -m helm doctor                      # is this root sound? changes nothing
-git clone <your repository> projects/api    # each project is its own git checkout
-python3 -m helm adopt projects/api --domain software-delivery
-```
+- Python 3.10 or newer, and git.
+- At least one agent CLI on your `PATH`, already logged in:
+  [Claude Code](https://claude.com/claude-code),
+  [Codex CLI](https://github.com/openai/codex), [Cursor CLI](https://cursor.com),
+  [pi](https://pi.dev), [opencode](https://opencode.ai), omp, Devin CLI or
+  Antigravity CLI (`agy`). Agents run on your own accounts and bill them.
+- Access to at least two models, through one runtime or two. Every change is
+  reviewed on a different model than the one that wrote it, and Helm refuses
+  a same-model reviewer.
+- Optional: the [GitHub CLI](https://cli.github.com), logged in, for
+  pull-request delivery, and a workbench host (Herdr or Orca) to see one pane
+  per agent.
 
-Then start your agent CLI with this directory as its working root. It reads
-`AGENTS.md`, and from there your words are the interface:
+Then, from a terminal:
 
-```text
-you:   work on the next ticket for api: add rate limiting to the login route
-agent: routes it to a task lead for it; the lead proposes a requirement gate
-you:   helm gate decide <lead-task> --type requirement --confirm
-       ... the solution gate the same way ...
-agent: a worker is launched in its own worktree; a reviewer on another model
-       reads the change; you are asked only for the delivery decision
-you:   helm task approve <task>              # approval binds to the reviewed tip
-you:   helm task merge <task>                # or a pull request, or another round
-```
+1. Clone Helm. The checkout is already a working Helm root.
+   There is no Helm installation step and no `helm init`.
 
-`helm pending` prints what waits on you and nothing else; `helm status`
-shows the whole board; `helm ledger` shows what each task cost and caught.
+   ```sh
+   git clone https://github.com/ShenghaiWang/helm.git && cd helm
+   ```
+
+2. Give yourself a `helm` command. Every command in this README is written
+   as `helm`, and each one is the same as `python3 -m helm` run from the Helm
+   root. The simplest way is an alias, which lasts for this terminal only:
+
+   ```sh
+   alias helm='python3 -m helm'
+   ```
+
+   To have `helm` everywhere, run `python3 -m pip install --editable .`
+   inside a virtual environment.
+
+3. Check the root and the agents this machine can start. Both commands
+   change nothing.
+
+   ```sh
+   helm doctor          # exit 0 means healthy; it names anything to fix
+   helm agent check     # which agent CLIs Helm found on PATH
+   ```
+
+4. Adopt a project. The source must be a git repository with at least one
+   commit. Helm clones it into `projects/<id>`, where the id is the
+   directory name (`api` below) unless you pass `--id`. It clones from the
+   repository's `origin` remote when it has one, so push first. Your original
+   checkout is never touched. `--delivery` sets how finished work lands:
+   `local` merges into the clone, `pr` opens a pull request.
+
+   ```sh
+   helm domain list                                              # domains you can pick
+   helm adopt ~/code/api --domain software-delivery --delivery local
+   ```
+
+   Adopt ends by running `helm doctor --project api`. If it reports an
+   error, fix what it names before your first task.
+
+5. Start your agent CLI in the Helm root, for example `claude` or `codex`
+   run from the `helm` directory. Put differently: start any supported agent
+   with this directory as its working root. Claude Code reads `CLAUDE.md`
+   and the others read `AGENTS.md`; both lead to the same instructions. That
+   agent is now your **coordinator**. It runs `helm` commands for you, so
+   allow it shell access when your CLI asks.
+
+## Your first task, step by step
+
+You are the **commander**: the person who decides. The coordinator relays
+between you and the agents. Each request gets a **task lead**, an agent that
+drives that one piece of work, and the lead starts a **worker** that writes
+the code in its own worktree. Every `helm` command below is one you can type
+yourself, or ask the coordinator to run once you have said yes.
+
+You will see two kinds of id. The lead's own task (`<lead-task>`, shown as
+"foreman task" in some output) holds the gates. The worker's task (`<task>`)
+holds the code, and it is the one you approve, merge and clean up.
+`helm status` lists every open decision with its task id.
+
+Helm does not wake you while you are away. The coordinator only acts inside
+a conversation turn, so check in with `helm pending`, or ask the coordinator
+"anything for me?". `helm pending` prints only what waits on you, with clock
+time and age, and nothing when nothing does.
+
+1. **Ask for the work.** Tell the coordinator what you want, naming the
+   project id:
+
+   ```text
+   work on api: add rate limiting to the login route
+   ```
+
+   It runs `helm route api "add rate limiting to the login route"`, which
+   appoints a task lead and returns at once.
+
+2. **Decide the requirement gate.** The lead writes down what the change is
+   for: goal, scope, what is out of scope, and what done means.
+   `helm pending` shows a line like
+   `GATE waiting: Decide the requirement gate for foreman task <lead-task>: ...`.
+   Copy the id from it, read the full proposal with
+   `helm inspect <lead-task>`, then decide:
+
+   ```sh
+   helm gate decide <lead-task> --type requirement --confirm
+   ```
+
+   If the proposal is wrong, do not confirm it. Tell the coordinator what to
+   change (or `helm route api "..."`), and the lead proposes again. A
+   proposal missing its done or out-of-scope line is marked `[thin: ...]`.
+   `--skip` waives a gate on the record; use it only when the gate adds
+   nothing, such as an obvious one-line fix.
+
+3. **Decide the solution gate.** The lead then proposes how it will build
+   the change: approach, boundaries, verification, risks. Decide it the same
+   way:
+
+   ```sh
+   helm gate decide <lead-task> --type solution --confirm
+   ```
+
+   One confirmed pair authorizes exactly one state-changing task. Nothing
+   edits code before both gates are decided. Later rounds on the same task
+   reuse that authorization. A task the lead shapes `small` skips both gates
+   with a recorded waiver, so you may not see steps 2 and 3 for tiny changes.
+
+4. **Let it run.** The lead cuts a fresh worktree and branch, launches the
+   worker, answers its questions, and runs `helm review`: an independent
+   reviewer on a different model reads the change, and the rounds go on
+   until author and reviewer agree. You do not run the review yourself.
+
+   ```sh
+   helm pending     # what waits on you
+   helm status      # the whole board
+   helm watch       # flags workers that have gone silent
+   ```
+
+   If a worker asks something only you can answer, it appears in
+   `helm pending`. Reply with `helm worker answer <worker-id> --text "..."`.
+
+5. **Make the delivery decision.** When no driver is left (the lead
+   reported, stood down, or the project declined one), Helm records a
+   **delivery decision**: read the result with `helm inspect <task>`, then
+   choose. You answer it by doing the thing you chose:
+
+   - Merge it locally or open a pull request: step 6.
+   - Another round: tell the coordinator what to change. It runs
+     `helm task continue <task> --state-changing --brief "..."`.
+   - Drop it: `helm task cleanup <task>` (step 7).
+
+   The decision shows in `helm status` and `helm pending`, repeats in
+   `helm watch` until answered, and closes itself once the task is merged,
+   continued, or cleaned up. A free-text follow-up from
+   `helm project action` is never auto-closed. Helm routes the result to the
+   lead, the project's overview pane and the durable record before any of
+   that runs and a tab is released, and keeps any tab whose outcome reached
+   nothing, because that pane is then the only copy.
+
+6. **Approve and merge.** Approval binds to the exact reviewed tip and
+   tree. Any change after it needs another review. Use the command that
+   matches the project's `--delivery`.
+
+   ```sh
+   helm task approve <task>
+   helm task merge <task>            # local: fast-forwards the task branch into the base branch of projects/api
+   helm task pr <task> --confirm     # pr: pushes the branch and opens a pull request (needs gh)
+   ```
+
+   After a local merge the change is on the base branch of `projects/api`,
+   whose `origin` is your real remote when the source had one. Push from
+   there when you are ready.
+
+7. **Clean up.** Delivery is not finalization. A merged task still holds
+   its worktree, its branch and its worker directories, so Helm raises a
+   cleanup decision naming what `helm task cleanup <task>` would remove.
+   Cleanup deletes a checkout and a branch, so Helm never runs it by itself,
+   and the work is not finalized until that approved cleanup decision is
+   resolved. Running the command yourself is that approval.
+
+   ```sh
+   helm task cleanup <task>
+   ```
+
+   To have Helm clean up right after every clean fast-forward merge instead,
+   opt in with `helm prefs set cleanup.after_merge auto`.
+
+If something looks stuck, `helm doctor --project api` checks the project and
+`helm pending --heal` settles workers whose process is provably gone. See
+[docs/delegation.md](docs/delegation.md) for routing and gates and
+[docs/delivery.md](docs/delivery.md) for delivery and cleanup.
+
+## Everyday commands
+
+| Command | What it does |
+| --- | --- |
+| `helm pending` | Only what waits on you. Silent when nothing does. |
+| `helm status` | Every active task and every decision waiting on you. |
+| `helm route <project> "<text>"` | Hand a request to that project's task lead. `--ticket T` reaches the lead on that work, `--new` appoints another. |
+| `helm inspect <task>` | A task's full record, including gate proposals. |
+| `helm gate decide <lead-task> --type requirement\|solution --confirm` | Decide a gate (`--skip` to waive it). |
+| `helm worker answer <worker-id> --text "..."` | Answer a worker's question. |
+| `helm task approve <task>` | Approve the reviewed tip. |
+| `helm task merge <task>` | Merge an approved task locally. |
+| `helm task cleanup <task>` | Remove a delivered task's worktree and branch. |
+| `helm prefs show` / `helm prefs set <key> <value>` | Read or set this machine's preferences. |
+| `helm doctor [--project <id>]` | Read-only health check of the root or one project. |
+| `helm watch` | Flag workers that have gone silent. |
+| `helm ledger` | What each task cost and what review caught. |
 
 ## How it works
 
-```text
-commander   → the human; owns approval and anything irreversible
-coordinator → picks the project, composes context, holds the approval gate
-task lead   → one per unit of work, named for it; turns a goal into a task,
-              drives and answers the worker, and ends when the work does
-worker      → one per task; works only in its own worktree, reports by protocol
-reviewer    → independent agent on a different model; cross-checks every change
-```
+Five roles:
 
-One request travels like this:
+- **Commander.** You. You own approval and anything irreversible.
+- **Coordinator.** The agent started in the Helm root. It picks the project,
+  composes context and holds the approval gate. It never edits project files.
+- **Task lead.** One per unit of work. It turns a goal into a task, drives
+  the worker, and ends when the work does.
+- **Worker.** One per task. It works only in its own worktree and reports by
+  protocol messages (`status`, `question`, `result`, `blocker`,
+  `approval-needed`).
+- **Reviewer.** An independent agent on a different model. Helm refuses a
+  reviewer on the author's model. `review.model` names the model reviewers
+  use.
 
-1. **Route.** `helm route <project> "..."` hands the commander's words to a
-   task lead and returns at once; `--ticket` reaches the lead already on that
-   work, `--new` appoints one for a separate unit, and work with no lead gets
-   one appointed first. Several leads run side by side and none waits on the
-   others.
-2. **Gate.** The lead proposes a requirement contract and then a technical
-   solution; only the root confirms each, and one confirmed pair authorizes
-   exactly one state-changing task.
-3. **Cut a worktree.** The task's worktree and branch are cut from a fresh,
-   verified base — never from whatever the checkout happens to sit on.
-4. **Brief and launch.** One worker, one runtime, model and effort chosen for
-   the task, one context document holding exactly one project's knowledge.
-   The task's shape — small, standard or critical — sizes the review rounds,
-   the effort floor and the evidence gate, so a colour token and a migration
-   do not get the same ceremony.
-5. **Drive.** The worker pushes `status`, `question`, `result`, `blocker`
-   and `approval-needed` messages; questions are answered into its inbox; a
-   protected action pauses the task until the root releases it.
-6. **Review.** An independent reviewer on a different model reads the change;
-   rounds go back to the same author session until both agree. Helm refuses
-   a reviewer that would run on the author's model, `review.model` names the
-   model reviewers use, and a read-only task's report is reviewed the same
-   way as a code change. Text the commander types into a worker's pane is
-   recorded as unverified feedback; only `helm feedback accept` at the root
-   marks it as theirs, and even then it approves nothing.
-7. **Decide delivery.** When no driver is left, Helm records a delivery
-   decision for the commander: local merge, pull request, another round, or
-   cleanup — and then a cleanup decision, because delivery is not
-   finalization. An open pull request is watched on its own: a red check or
-   a new review thread wakes the task's lead with one message
-   ([delivery](docs/delivery.md#the-pr-watch-wakes-the-lead)).
+A task's shape (small, standard or critical) sizes its review rounds, effort
+floor and evidence, so a colour change and a migration do not get the same
+ceremony. A small task may skip the gate pair with a recorded waiver. An open
+pull request is watched, and a red check or new review thread wakes the
+task's lead. Text you type into a worker's pane is recorded as unverified
+feedback until `helm feedback accept` marks it as yours, and even then it
+approves nothing.
 
-Every step above is a section of the [documentation map](#documentation-map).
+Four things stay governed however much the agents do:
 
-## What Helm holds onto
-
-Four things stay governed however much responsibility the agents carry.
-Each is a boundary you can point at in the code, not a property claimed in
-prose:
-
-- **Authority.** It is held, not asserted: every protected operation, from a
-  merge to a standing approval, begins by obtaining an authority only the
-  root can hold, and an approval binds to the exact revision, index, tree and
-  artifacts it was granted for. What that boundary does and does not defend
-  against is written down in [docs/security.md](docs/security.md).
-- **Knowledge.** It is composed per task and bounded: core safety rules, one
-  resolved domain, one project's own files, in that order, each layer able to
-  make a choice more specific and none able to make it wider.
-- **Context.** One project per worker, with no exceptions: its own worktree,
-  branch, agent and context document.
-- **Verification.** It is structural: a state-changing task cannot start
-  until a requirement gate and a solution gate have been decided by the
-  root, and an independent review runs on a different model than the
+- **Authority.** Every protected operation needs an authority only the root
+  holds, and an approval binds to the exact revision and tree it was given
+  for. See [docs/security.md](docs/security.md) for what this does and does
+  not defend against.
+- **Knowledge.** Each task's context is composed from core safety rules, one
+  domain and one project's own files. Each layer can narrow a choice, never
+  widen it.
+- **Context.** One project per worker, with its own worktree, branch, agent
+  and context document.
+- **Verification.** A state-changing task cannot start until both gates are
+  decided, and every change is reviewed on a different model than the
   author's.
 
-## Why Helm
+## Agent runtimes
 
-**It drives the work; you do not.** A task lead per unit of work turns a goal
-into a task, launches the worker, answers its questions, runs the review loop,
-and escalates only what it cannot decide. You say what you want once; the
-next thing you hear is the result, or the one decision only you can make.
-
-**It remembers, so you do not have to.** Every task's state — what is
-running, what is waiting on you, what was decided and when — lives in Helm's
-records, not in your head or a chat window. `helm pending` prints only what
-needs the commander, stamped with the clock time and how long it has waited, and
-is silent on a quiet root; `helm status` shows the whole board. Come back
-after a day away, or start a fresh session, and the context is there. A
-coordinator that has read only a project's status record can take it over
-mid-stream.
-
-**One person runs many projects at once.** Projects proceed in parallel,
-each in its own worktree with its own agent, and nothing leaks between them.
-Attention is the scarce resource, and Helm spends it only on the short list
-it cannot decide: merge, push, publish, delete, a missing credential, a
-genuine change of scope. Routine choices — naming, layout, which of two
-acceptable approaches — never reach you.
-
-**Nothing irreversible happens without you.** Workers, domain files and
-project files are data; none of them can approve, merge, publish or widen a
-brief. An approval binds to the exact tree it was given for, a change after
-it needs another review, and delivery is not finalization: a merged task's
-worktree and branch are shed only when you say so.
-
-**Your own checkout is never touched.** Every task is cut from a fresh,
-verified base into its own worktree and branch; one ticket keeps one
-worktree across rounds; the ticket id lands in the branch name where a
-reviewer looks for it. The project root stays yours.
-
-**Coder and reviewer work it out between themselves.** `helm review` puts
-an independent reviewer on every change and keeps the two sessions talking:
-findings go back to the same author session, the author fixes and reports,
-the reviewer reads again, and the rounds continue until both agree or the
-round limit stops them. The rules of that exchange — what a reviewer checks,
-when a change needs a spec first, what independence means — come from the
-`code-review` domain, composed into both briefs. A reviewer running the
-author's model shares the blind spots that produced the bug, so Helm
-chooses a different model for the review, and says so when it cannot. You
-see the outcome and the catches, not the back-and-forth.
-
-**The right agent, model and effort for each task, decided per task.** The
-runtime is chosen on fit — which agent can read the repository's own skills,
-which vendor keeps the review independent, what it costs — the model on the
-shape of the work, and the reasoning effort on its risk: high for
-security-shaped code and its review, medium for ordinary feature work, low
-for mechanical rounds. A project can pin any of the three and a root can set
-floors and exclusions, but nothing is inherited silently, and every choice
-is stated when the work is relayed.
-
-**Knowledge is shared across projects, and it keeps learning.** Know-how
-lives in domain packs, not in any one repository: every project that
-resolves a domain gets the same knowledge and guardrails, and a domain can
-extend another, so a practice is written once and inherited everywhere. A
-product that is a web app, a marketing site and a mobile app shares one
-domain rather than three drifting copies of the same instructions — the
-thing a single-agent setup cannot do, because there the knowledge sits in
-one repository's own instruction file and the next project starts blind. It
-grows as the work does, and it learns from you: a rule you state (`helm
-learning teach`) is applied at once with you as its provenance; a review
-finding or an answer that recurs across tasks is mined into a proposal with
-its evidence; a finished task's result is proposed too. Once a human decides
-— `helm learning triage`, one command for several — the fact is appended to
-the domain and attaches to every later task in any project that resolves it.
-A repository's own skills attach the same way. Nothing may approve its own
-knowledge.
-
-**Nobody has to watch the panes.** Every agent runs in a real terminal you
-can open when you want to look, but silence is measured for you: a stalled
-worker, a dead reviewer or an unanswered question shows up as an item, not as
-a pane you happened to glance at. A scheduled watchdog carries the same
-check outside the conversation.
-
-**You know what it cost.** Tokens per task from the runtimes' own
-transcripts, review rounds and catches, human interventions by kind — on the
-record, per task.
-
-**Any agent CLI, none required.** Built-in launch definitions for eight
-runtimes, shown in Herdr or Orca when Helm runs inside one, and a plain
-process fallback when neither is there.
-Local-first: the repository itself plus an optional command, no service.
-
-## Start here: repository-native agent workflow
-
-A normal checkout is already a usable Helm root. Enter the repository and
-start any supported agent with this directory as its working root; it reads
-[`AGENTS.md`](AGENTS.md) automatically. Do not initialize anything first:
+A worker is an agent CLI. Helm ships launch definitions for `claude` (Claude
+Code), `codex` (Codex CLI), `pi`, `opencode`, `cursor` (executable
+`cursor-agent`), `omp` (Oh My Pi), `devin` (Devin CLI) and `antigravity`
+(executable `agy`) in [`helm/runtimes.py`](helm/runtimes.py). A runtime is
+available only when its executable is on `PATH`. A worker runs in its
+interactive form inside a Herdr pane or an Orca terminal, and in its print
+form otherwise.
 
 ```sh
-cd /path/to/helm
-# start your supported agent with this directory as its working root
+helm agent check                    # which runtimes this machine can start
+helm adopt ~/code/api --agent pi    # pin a project's runtime
 ```
 
-The native path needs Python 3.10 or newer and git on the machine, and
-nothing else: no Helm installation step, no `helm init`, no worker
-configuration. The agent runs Helm's own commands from the checkout. It then:
+Runtime, model and effort each resolve most specific first: the task, the
+project's pin in `.helm/project.json`, `HELM_AGENT` / `HELM_MODEL` /
+`HELM_EFFORT`, the root's preferences, and for the runtime alone, the runtime
+the coordinator itself runs under. A model comes from the runtime's live
+catalogue and is never guessed. A root can restrict a model family to some
+runtimes with `helm prefs set model.runtimes.<family> <runtime>`. Details in
+[docs/runtimes.md](docs/runtimes.md).
 
-1. reads `AGENTS.md` and inspects the existing root; a conversation is never
-   turned into initialization or project registration;
-2. discovers projects only as direct children of `projects/`, each an
-   isolated, committed Git repository, and asks when the project or task is
-   ambiguous;
-3. loads the selected project's domain defaults, resolves one domain, and
-   composes bounded context — guidance, never authorization;
-4. delegates the work to a worker in an isolated task worktree, drives it,
-   and relays its messages;
-5. commits the result to the task branch, proposes durable learnings, and
-   waits for approval before merge, publish, push, deletion, or any other
-   destructive or external action.
+## Root-local operator preferences
 
-`helm init <other-root>` exists only for creating a separate custom root.
-
-To bring your own repository under Helm, one command does the four steps a
-newcomer would otherwise have to know:
+Helm ships no operator choices. Your default agent, model, effort and
+excluded runtimes live in `preferences.json` at the root, which git ignores.
+The repository carries the schema and the CLI and never carries the answers.
 
 ```sh
-helm adopt ~/code/widgets --delivery pr --domain software-delivery
+helm prefs show
+helm prefs set agent.default claude
+helm prefs set agent.exclude codex omp
+helm prefs set effort.default medium
+helm prefs set review.model <model>     # what reviewers run; never the author's model
 ```
 
-It clones the repository into `projects/widgets` (from its own `origin`, so
-the clone's upstream is the real remote; the original is untouched), writes
-`.helm/project.json` with the label, delivery policy, domain and any pins
-you passed, registers the project, runs the preflight for it, and prints
-the `helm route` line to try first. A repository already under `projects/`
-is adopted in place, and an existing `.helm/project.json` is read, not
-overwritten.
+Every key is enumerated and every value validated, so the file cannot hold a
+credential. Only you can write it; a project cannot add or remove an
+exclusion. Run `helm prefs keys` for the full list. See
+[docs/runtimes.md](docs/runtimes.md#root-local-operator-preferences).
+
+## Workbench hosts: Herdr and Orca
+
+If Helm runs inside the Herdr terminal or the Orca app, it shows one pane per
+agent in one Helm-owned space per project. It never adopts or touches a space
+or terminal it did not create. Without a host, agents run as plain processes
+and you lose only the view. A host presents and wakes workers; it never
+carries authority. See [docs/workbench-hosts.md](docs/workbench-hosts.md),
+[docs/herdr.md](docs/herdr.md) and [docs/orca.md](docs/orca.md).
+
+## Knowledge: domains, learning, skills
+
+A **domain** is shared know-how in `domains/<id>/knowledge.md` and
+`guardrails.md`. Every project that resolves a domain gets it, and a domain
+can `extend` another, so a practice is written once. An optional pack is two
+files, such as `domains/publishing/knowledge.md` and `guardrails.md`. Helm
+records a project's first resolved domain as its default and never guesses
+one from a brief.
+
+Knowledge grows from the work. `helm learning teach` applies a rule you state
+at once. Recurring review findings and finished tasks become proposals that
+you approve with `helm learning triage`. Nothing approves its own knowledge.
+
+A repository's own **skills** (`SKILL.md` files under `.agents/skills/`, or a
+runtime's root such as `.claude/skills/`) attach per task. `helm skills
+<project>` shows what a project declares and what a brief would select. A
+skill is guidance, never authority: it cannot authorize a protected action
+or reach outside its project. See [docs/knowledge.md](docs/knowledge.md) and
+[docs/skills.md](docs/skills.md).
+
+## Safety boundaries
+
+Helm reads guidance from four layers. Only the first is authority:
+
+| Layer | Lives in | Tracked | Authority |
+| --- | --- | --- | --- |
+| Shipped product policy | [`helm/policy.py`](helm/policy.py), [`helm/core.py`](helm/core.py), [`helm/cli.py`](helm/cli.py) | yes | the boundary; nothing below can weaken it |
+| Shared domain knowledge | `domains/<id>/` | yes | generic guidance a worker reads |
+| Project-local knowledge | `projects/<id>/.helm/` | no | one project's conventions; cannot widen scope |
+| Root-local operator preferences | `preferences.json` | no | this installation's defaults and restrictions |
+
+The other three can make a choice more specific, never wider. None can
+authorize a merge, push, publish or deletion, or carry a credential. Worker
+text is data too: it cannot approve, merge or widen a brief.
+
+Projects are strictly isolated. One worker serves one project, and nothing
+(workers, worktrees, conversations, findings) is reused across projects. A
+request that seems to span projects stops and asks. Your own project
+checkout is never edited; every task gets its own worktree cut from a fresh,
+verified base.
+
+Tracked Helm files stay generic. They never carry real project names, ticket
+histories, branch names, task ids, prices or one commander's dated
+decisions. Those belong in ignored `projects/`, `state/` or
+`preferences.json`.
+
+Helm has no remote knowledge service, no general policy engine, and no
+autonomous merge, push or PR automation.
 
 ## Helm root layout
 
-Only the placeholder files are tracked; the contents below are local and
-ignored, so project repositories, agent profiles, state, locks, worker output,
-credentials and task worktrees never enter the repository. Domains are the
-one exception: the shared packs allowlisted in `.gitignore` ship with Helm,
-and any other domain a root grows stays local.
+Only placeholder files are tracked. Everything else is local and ignored,
+except the shared domain packs allowlisted in `.gitignore`.
 
 ```text
 <helm-root>/
@@ -271,156 +379,9 @@ and any other domain a root grows stays local.
   preferences.json                   # optional root-local operator preferences
 ```
 
-Tracked Helm files are generic product assets. They never carry concrete
-information from the projects a root manages — no real project names, ticket
-histories, branch names, task or message ids, prices, or one commander's
-dated decisions. Those belong in ignored `projects/` checkouts, ignored
-`state/`, or `preferences.json`.
-
-## Four layers of guidance
-
-Helm reads guidance from four places. They are not interchangeable, and
-putting something in the wrong one is how a personal choice becomes a product
-rule or a project talks its way past a limit:
-
-| Layer | Lives in | Tracked | Authority |
-| --- | --- | --- | --- |
-| Shipped product policy | [`helm/core.py`](helm/core.py), [`helm/cli.py`](helm/cli.py) | yes | the boundary; nothing below it can weaken this |
-| Shared domain knowledge | `domains/<id>/` | yes | guidance a worker reads; generic, no root's specifics |
-| Project-local knowledge | `projects/<id>/.helm/` | no | one project's conventions; untrusted, cannot widen scope |
-| Root-local operator preferences | `<helm-root>/preferences.json` | no | this installation's defaults and restrictions |
-
-Only the first is authority. The other three are data: they can make a choice
-more specific, never wider, and none of them can authorize a merge, push,
-publish or deletion, or carry a credential.
-
-**Strict project isolation** follows from the same rule. One worker serves
-exactly one project; workers, tabs, worktrees and conversations are never
-reused across projects; composed context contains one project's material
-only; the coordinator does not carry another project's findings, files,
-conventions or credentials into a brief or an answer; and a request that
-appears to span projects is stopped and clarified rather than merged.
-
-## Agent runtimes
-
-A worker is an agent CLI. Helm ships launch definitions for `claude` (Claude
-Code), `codex` (Codex CLI), `pi`, `opencode`, `cursor` (whose executable is
-`cursor-agent`), `omp` (Oh My Pi), `devin` (Devin CLI) and `antigravity`
-(Antigravity CLI, whose executable is `agy`) in
-[`helm/runtimes.py`](helm/runtimes.py);
-a runtime is available when its executable is on `PATH`, and a name alone
-never makes one available. A worker runs in its interactive form inside a Herdr pane
-or an Orca terminal, and in its print form on the process fallback.
-
-```sh
-helm run api "Fix the failing import" --agent pi
-helm agent check      # which runtimes this machine can start
-```
-
-The runtime for a task resolves most-specific-first: the task's own `--agent`,
-the project's pin (`"agent": "codex"` in `.helm/project.json`), `HELM_AGENT`
-or a configured profile, the root's `agent.default` preference, then the
-runtime this session is itself running under. The **model** and the
-**effort** resolve the same way — `--model` and `--effort` on the task, the
-project's pin, `HELM_MODEL` and `HELM_EFFORT`, the root's `model.default` and
-`effort.default` — with no detection step, because a wrong model guess runs,
-bills and answers. Neither is ever invented: a model comes from the runtime's
-live catalogue, and an effort a runtime cannot express is refused rather than
-dropped. A restricted model family runs only on the runtimes a root allows
-(`helm prefs set model.runtimes.<family> <runtime>`), and refusal is never
-substitution. The detail is in [docs/runtimes.md](docs/runtimes.md).
-
-## Root-local operator preferences
-
-Helm ships no operator choices. Which agent this machine defaults to, which
-model, which runtimes it will not pay to start, and which model families may
-only run where are answers about one installation, so they live in
-`preferences.json` at the root, which `.gitignore` excludes. The repository
-carries the schema, the CLI, the docs and the tests, and it never carries the answers.
-
-```sh
-helm prefs show                        # effective values, env overrides, legacy state
-helm prefs set agent.default claude
-helm prefs set agent.exclude codex omp
-helm prefs set effort.default medium
-helm prefs set execution.turns on        # workers run as resumed non-interactive turns; nothing is typed into a pane
-helm prefs set review.model some-model   # what reviewers run; never the author's model
-helm prefs set orca.register_projects all # all (default), none, or project ids: which projects get their own Orca entry
-```
-
-Every key is enumerated and every value validated, so the file cannot hold a
-credential; writes are root-only, reads are open; a project may pin its own
-agent or model and can neither add nor remove an exclusion. See
-[docs/runtimes.md](docs/runtimes.md#root-local-operator-preferences).
-
-## Knowledge: domains, learning, skills
-
-Every worker gets one private context document: core safety rules, then the
-resolved domain's `knowledge.md` and `guardrails.md`, then the project's
-`.helm/knowledge.md`, then the project's own skills, then the task. A
-domain attaches by itself — Helm records the first domain resolved for a
-project as its default and never guesses one from the words in a brief. A
-domain declares its bases with `extends`, so `domains/software-delivery/`
-(lifecycle, roles, coordination) is inherited rather than restated, and an
-optional pack is two files, `domains/publishing/knowledge.md` and
-`guardrails.md`.
-
-A finished task is evidence: Helm proposes domain learnings from it, and once
-a human approves and applies one it lives in the domain's `knowledge.md` and
-reaches every later task that resolves that domain. Nothing approves its own
-knowledge.
-
-Repositories carry their task-varying know-how as skills — `SKILL.md`
-manifests under `.agents/skills/` for every runtime, or a runtime's own root
-such as `.claude/skills/`. `helm skills <project>` shows what a project
-declares and what a brief would select; a project pins or denies skills in
-its own file. A skill is guidance a worker reads, never authority: it cannot
-authorize a protected action or reach outside its project, and Helm ships
-none. See [docs/knowledge.md](docs/knowledge.md) and
-[docs/skills.md](docs/skills.md).
-
-## From a result to a finished task
-
-A worker's `result` is a milestone, not the end. Every terminal report is
-written into the project's status record as it arrives, so a final summary
-flows worker → task lead → Helm and survives the pane and the session. While a
-lead is live it keeps driving; once no driver is left — the lead
-reported, stood down, or the project declined one — Helm records a
-**delivery decision** for the commander: read the outcome, then choose
-review, another round, local merge, PR delivery, or cleanup. It shows in
-`helm status` and `helm pending`, repeats in `helm watch` until answered, and
-closes itself once the task is merged, continued, or cleaned up; a free-text
-follow-up from `helm project action` is never auto-closed.
-
-Recording an outcome is not delivering it. A worker reports from inside its
-own pane, so Helm routes the summary and the decision to the live lead,
-the project's overview pane and the durable record before any of that runs
-and a tab is released; a tab whose outcome reached nothing is kept, because
-that pane is then the only copy.
-
-**Delivery is not finalization.** A merged task still holds its worktree,
-its branch and its worker directories, so Helm raises a second decision
-naming exactly what `helm task cleanup <task>` would shed. Cleanup deletes a
-checkout and a branch, so Helm never runs it by itself, and the work is not
-finalized until that approved cleanup decision is resolved. See
-[docs/delivery.md](docs/delivery.md).
-
-## Optional Helm CLI
-
-The CLI is for initialization, inspection, automation and tests; a
-repository-native request never asks the commander to run it.
-
-```sh
-python3 -m pip install --editable .    # or python3 -m helm ...
-helm doctor                            # read-only preflight of the root; --project <id> for one project
-helm status                            # active tasks, decisions waiting on you
-helm pending                           # only what waits on a human; silent when nothing does
-NO_COLOR=1 python3 -m unittest discover -s tests -p 'test_*.py'
-```
-
-`helm doctor` changes nothing and runs no provider command; its contract is in
-[docs/doctor.md](docs/doctor.md). Worker automation overrides (`--command`,
-profiles, `HELM_WORKER_COMMAND`) and the adapter conventions in
+`helm init <other-root>` exists only to create a separate custom root.
+Worker automation overrides (`helm run --command`, profiles,
+`HELM_WORKER_COMMAND`) and the conventions in
 [docs/agent-adapters.md](docs/agent-adapters.md) are advanced inputs, not
 prerequisites. See [docs/cli.md](docs/cli.md).
 
@@ -428,11 +389,10 @@ prerequisites. See [docs/cli.md](docs/cli.md).
 
 ```sh
 python3 -m unittest discover -s tests        # the whole suite, serially (what CI runs)
-python3 tools/run_tests.py                   # the same suite sharded across processes, about four times faster
+python3 tools/run_tests.py                   # the same suite sharded across processes
 ```
 
-Tests that need real agent runtimes on `PATH` skip and say which; the suite
-also runs under an empty home and a bare `PATH`.
+More in [docs/cli.md](docs/cli.md#running-the-tests).
 
 ## Documentation map
 
@@ -444,24 +404,24 @@ also runs under an empty home and a bare `PATH`.
 | [docs/worker-lifecycle.md](docs/worker-lifecycle.md) | the state machine that reconciles a worker's messages with what the OS observed |
 | [docs/approvals.md](docs/approvals.md) | the authority boundary, standing grants, a paused task and its release, repair |
 | [docs/security.md](docs/security.md) | the threat model: what the boundary defends against, and what it does not |
-| [docs/delivery.md](docs/delivery.md) | the delivery decision, local and PR delivery, build outputs, the cleanup gate |
+| [docs/delivery.md](docs/delivery.md) | the delivery decision, local and PR delivery, the PR watch, build outputs, the cleanup gate |
 | [docs/worktrees.md](docs/worktrees.md) | the fresh verified base, naming the base branch, one ticket one worktree |
 | [docs/knowledge.md](docs/knowledge.md) | bounded domain context, domain chains, learning proposals, skills, when a change needs a spec |
 | [docs/skills.md](docs/skills.md) | the skills contract in full, including non-goals |
 | [docs/runtimes.md](docs/runtimes.md) | runtime, model and effort selection, family restrictions, `preferences.json` |
-| [docs/workbench-hosts.md](docs/workbench-hosts.md) | the host protocol: how Helm places, wakes and mirrors workers, and why a host never carries authority |
+| [docs/workbench-hosts.md](docs/workbench-hosts.md) | how Helm places, wakes and mirrors workers, and why a host never carries authority |
 | [docs/herdr.md](docs/herdr.md) | Herdr spaces, labels, when a space closes |
-| [docs/orca.md](docs/orca.md) | Orca: project and task worktree entries, one tab per worker, what Helm never touches |
+| [docs/orca.md](docs/orca.md) | Orca project and task worktree entries, one tab per worker, what Helm never touches |
 | [docs/agent-adapters.md](docs/agent-adapters.md) | adapter conventions for a new provider |
 | [docs/evaluation.md](docs/evaluation.md) | `helm eval`: replaying closed tickets on three arms, closed-book |
 | [docs/doctor.md](docs/doctor.md) | every `helm doctor` check and its JSON |
-| [docs/cli.md](docs/cli.md) | installing, the preflight, the tests, automation overrides, reporting surfaces |
+| [docs/cli.md](docs/cli.md) | installing, `helm adopt`, the preflight, the tests, automation overrides, reporting surfaces |
 
 The safety invariants live in code: [`helm/policy.py`](helm/policy.py) for
-the safety rules every agent inherits; [`helm/core.py`](helm/core.py) for
-isolation, root and state validation, the process fallback, context
-boundaries and approval immutability; [`helm/herdr.py`](helm/herdr.py) and
-[`helm/orca.py`](helm/orca.py) for workbench ownership.
+the rules every agent inherits, [`helm/core.py`](helm/core.py) for isolation,
+state validation, context boundaries and approval immutability, and
+[`helm/herdr.py`](helm/herdr.py) and [`helm/orca.py`](helm/orca.py) for
+workbench ownership.
 
 ## Command index
 
@@ -470,20 +430,24 @@ helm init [ROOT]
 helm adopt PATH [--id ID] [--label L] [--delivery local|pr] [--domain D]... [--base-branch B] [--no-lead] [--no-review] [--agent A] [--model M] [--effort E]
 helm doctor [--project PROJECT_ID] [--json] [--probe-runtimes]
 helm status [--project PROJECT_ID] · pending [--changes] [--heal] · ack PROJECT · ask record|show
-helm watch [--silence SECONDS] [--nudge] · watchdog install|run [--notify-command CMD] [--remind-after MIN] [--no-heal] · restart|uninstall
-helm route PROJECT TEXT [--agent A] [--model M] [--no-herdr]
+helm watch [--silence SECONDS] [--nudge] · watchdog install|run|restart|uninstall
+helm route PROJECT TEXT [--agent A] [--model M] [--ticket T] [--new] [--no-herdr]
 helm pr watch [--once] [--interval SECONDS]
-helm lead PROJECT [--agent A] [--command CMD] [--no-herdr] [--new] [--ticket T]
-helm gate propose|decide LEAD_TASK --type requirement|solution
+helm lead PROJECT [--agent A] [--model M] [--effort E] [--command CMD] [--no-herdr] [--new] [--ticket T]
+helm gate propose LEAD_TASK --type requirement|solution --text TEXT
+helm gate decide LEAD_TASK --type requirement|solution --confirm|--skip [--note N]
 helm run PROJECT [TASK] [--domain D] [--agent A] [--model M] [--effort E] [--no-herdr] [--async|--wait]
-helm task create --project P --brief TEXT [--read-only] [--shape small|standard|critical] [--shape-reason TEXT] [--ticket T] [--blocked-by TASK_ID]... [--base B] [--new] [--adopt-dirty-base]
+helm task create --project P --brief TEXT [--read-only] [--shape small|standard|critical] [--shape-reason TEXT] [--ticket T] [--skill-set S] [--blocked-by TASK_ID]... [--base B] [--new] [--adopt-dirty-base]
 helm task shape TASK_ID small|standard|critical [--reason TEXT]
+helm task amend TASK_ID --text TEXT [--confirm]
 helm task evidence TASK_ID --tip SHA --command CMD --exit N [--cases N] [--suite NAME=COUNT]... [--check NAME]
-helm task allocate|inspect|continue|reopen|approve|merge|deliver|pr|pr-status|pr-sync|outcome|cost|provenance|cleanup [--delete-branch]
+helm task allocate|inspect|continue|reopen|approve|merge|deliver|delivery|pr|pr-status|pr-sync|outcome|cost|provenance TASK_ID
+helm task cleanup TASK_ID [--delete-branch]
 helm task discard TASK_ID --confirm --note TEXT [--force-dirty]
-helm review TASK_ID [--reviewer-agent A] [--reviewer-model M] [--rounds N] [--reviewer-effort E]
-helm worker launch|round|poll|wait|message|report|answer|inbox|interrupt|action-start|reconcile|stop
-helm approval grant ACTION [--project P] [--note N] [--stale-days D] · list|check|revoke|release|repair
+helm review TASK_ID [--reviewer-agent A] [--reviewer-model M] [--reviewer-effort E] [--skill-set S] [--rounds N] [--timeout SECONDS]
+helm worker launch|round|poll|wait|message|report|answer|feedback|inbox|interrupt|action-start|withdraw|reconcile|stop
+helm feedback accept FEEDBACK_ID
+helm approval grant ACTION --note N [--project P] [--stale-days D] · list|check|revoke|release|repair
 helm authority init|status
 helm learning teach FACT (--domain D | --project P) [--note N] · mine [--days N] [--dry-run] · triage [--approve IDS] [--reject IDS] [--scope S] · stats
 helm learning propose|list|inspect|edit|approve|reject|apply
@@ -496,9 +460,3 @@ helm eval add|list|settings|run|status|checks|judge|sanitize|note|report
 helm ledger [--days N] [--project P] [--json]
 helm board [--out PATH] [--open] · tail WORKER_ID [-n LINES] · reflect [--hours N] · inspect TASK_ID
 ```
-
-Explicit project registration is useful for scripts, but every project must
-be an isolated Git repository with a commit; a non-Git directory requires an
-explicit `helm project add ... --init-git --confirm`, and discovery never
-initializes Git. Helm intentionally has no remote knowledge service, no
-general policy engine, and no autonomous merge, push, or PR automation.

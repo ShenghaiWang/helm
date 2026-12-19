@@ -36,6 +36,11 @@ owner's and is read instead — registers the project, then runs `helm doctor
 the project: `1` when something would stop its first task, such as a domain
 it declares that this root does not carry.
 
+`helm project add` registers a project without cloning, which is useful for
+scripts. Every project must still be an isolated Git repository with a
+commit. A non-Git directory needs an explicit `helm project add ...
+--init-git --confirm`, and discovery never initializes Git.
+
 ## Preflight: `helm doctor`
 
 `helm doctor` inspects a root without changing it — layout and root identity,
@@ -77,7 +82,12 @@ surfaces, and the repository contract — over the shared fixtures in
 ```sh
 NO_COLOR=1 python3 -m unittest discover -s tests -p 'test_*.py'   # the canonical full run
 NO_COLOR=1 python3 -m unittest tests.test_approvals                # one subsystem
+python3 tools/run_tests.py                                        # the same suite sharded across processes, about four times faster
 ```
+
+CI runs the whole suite serially. Tests that need real agent runtimes on
+`PATH` skip and say which. The suite also runs under an empty home and a
+bare `PATH`.
 
 `NO_COLOR=1` keeps assertions about rendered output independent of the
 terminal. Every module passes on its own and does not depend on the order
